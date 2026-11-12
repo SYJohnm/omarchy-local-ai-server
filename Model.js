@@ -77,19 +77,23 @@ function parseTokensPerSecond(line) {
   return parsed && parsed.kind === "tg" ? parsed.tps : null
 }
 
-// Live-progress text for the current slot state: a pp% (plus the prompt's
-// own processing speed) while the prompt is still being ingested, tok/s
-// once generation is actually producing tokens.
+// Live-progress text for the current slot state: how far ingestion has got
+// and how fast it is going, then the generation rate once tokens start
+// coming out. Ingestion is a whole number, generation keeps its decimal --
+// they differ by an order of magnitude anyway.
+//
+// Both halves are the answer during ingestion: the percentage alone does not
+// say whether the machine is working or wedged, and the rate alone does not
+// say how much is left. The separator is a middle dot, not " - ", which read
+// as a minus sign between two numbers.
 function metricText(showMetric, ppActive, ppPercent, tokensPerSec, ppTokensPerSec) {
   if (!showMetric) return ""
   if (ppActive) {
-    // Percent first: during ingestion the question is how far along it is,
-    // and its rate is the second half of the same answer. The "pp" label is
-    // gone -- a percentage next to a rate is only ever the prompt, and the
-    // two words cost bar width on the one state that already shows the most
-    // text.
     var pct = ppPercent.toFixed(0) + "%"
-    return ppTokensPerSec > 0 ? pct + " - " + ppTokensPerSec.toFixed(0) + " t/s" : pct
+    // No rate on the first poll of an ingestion, and none at all for a prompt
+    // that was served entirely from cache: the percentage still says what is
+    // happening.
+    return ppTokensPerSec > 0 ? pct + " · " + ppTokensPerSec.toFixed(0) + " t/s" : pct
   }
   if (tokensPerSec > 0) return tokensPerSec.toFixed(1) + " t/s"
   return ""

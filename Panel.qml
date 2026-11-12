@@ -5429,20 +5429,27 @@ Panel {
         root.lastDecodeSample = null
         return
       }
-      // Keyed on total as well as count, so a new request with a different
-      // prompt length never diffs against the tail of the previous one.
-      if (root.lastPromptSample && root.lastPromptSample.total === nPromptTotal &&
-          nPromptDone >= root.lastPromptSample.n) {
+      // Averaged over the whole ingestion, not between two polls, and over
+      // the tokens actually processed rather than the ones the cache already
+      // held. n_prompt_tokens_processed only moves when a batch lands, so a
+      // poll-to-poll diff reads zero for seconds at a time and no rate ever
+      // appeared; a window that starts with the prompt reports one as soon as
+      // anything has been processed, and a steadier one after that. Keyed on
+      // total as well, so a new request with a different prompt length never
+      // measures against the tail of the previous one.
+      var nProcessed = slot.n_prompt_tokens_processed || 0
+      if (!root.lastPromptSample || root.lastPromptSample.total !== nPromptTotal ||
+          nProcessed < root.lastPromptSample.n) {
+        root.lastPromptSample = { n: nProcessed, t: ppNow, total: nPromptTotal }
+        root.ppTokensPerSec = 0
+      } else {
         var ppDtSec = (ppNow - root.lastPromptSample.t) / 1000
-        var ppDn = nPromptDone - root.lastPromptSample.n
+        var ppDn = nProcessed - root.lastPromptSample.n
         if (ppDtSec > 0.05 && ppDn > 0) {
           root.ppTokensPerSec = ppDn / ppDtSec
           root.lastRateAtMs = ppNow
         }
-      } else {
-        root.ppTokensPerSec = 0
       }
-      root.lastPromptSample = { n: nPromptDone, t: ppNow, total: nPromptTotal }
       root.ppActive = true
       root.ppPercent = Math.min(100, (nPromptDone / nPromptTotal) * 100)
       root.lastDecodeSample = null
@@ -6328,14 +6335,16 @@ Panel {
   implicitHeight: button.implicitHeight
 
   // A typical full-width live readout. The bar slot never shrinks below this
-  // while a metric is showing, so the numbers ticking (9.8 → 127 t/s →
-  // 52% - 63 t/s) stop reflowing the whole bar. It is a floor, not a cap: a
-  // wider reading than this still grows the slot rather than being clipped.
+  // while a metric is showing, so the digits ticking (9.8 → 127 t/s) stop
+  // reflowing the whole bar. It is a floor, not a cap: ingestion's longer
+  // reading grows the slot and gives the width back when it ends. Sized to
+  // the generation rate, which is what the bar shows most of the time -- at
+  // the ingestion width the usual reading floated in half a slot of nothing.
   TextMetrics {
     id: barMetric
     font.family: root.bar.fontFamily
     font.pixelSize: Style.font.bodySmall
-    text: "100% - 999 t/s"
+    text: "999 t/s"
   }
   readonly property int barMetricFloor: Math.ceil(barMetric.advanceWidth) + Style.space(8)
 

@@ -51,11 +51,12 @@ test("parsePromptProgressLine reads live ingestion progress", () => {
   assert.strictEqual(Model.parsePromptProgressLine("unrelated log line"), null)
 })
 
-test("metricText degrades when pp percent is unknown", () => {
+test("ingestion reports how far and how fast, generation reports the rate", () => {
   // The ollama path has no live pp% sweep; the bar must still render.
   assert.strictEqual(Model.metricText(true, false, 0, 7.44, 0), "7.4 t/s")
-  assert.strictEqual(Model.metricText(true, true, 94, 0, 320), "94% - 320 t/s")
-  assert.strictEqual(Model.metricText(true, true, 45, 0, 0), "45%", "percent alone when the rate is unknown")
+  assert.strictEqual(Model.metricText(true, true, 94, 0, 320), "94% · 320 t/s")
+  assert.strictEqual(Model.metricText(true, true, 45, 7.44, 0), "45%",
+    "percent alone until a rate has been measured for this ingestion")
   assert.strictEqual(Model.metricText(false, true, 94, 0, 320), "", "hidden when showMetric is off")
 })
 
