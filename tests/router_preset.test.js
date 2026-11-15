@@ -165,3 +165,36 @@ test("two models with the same file name both reach the preset", () => {
   const sections = ini.split("\n").filter(l => l.startsWith("["))
   assert.strictEqual(new Set(sections).size, 2, "both sections, distinct aliases: " + sections)
 })
+
+// ---- loading a model through the router from the panel ----
+
+test("withModels gives every scanned model a section, and keeps tuned ones", () => {
+  const data = ModelsIni.fromProfiles({
+    "llamacpp::/m/Tuned-Q4_K_M.gguf": { alias: "tuned", gpuLayers: "8" }
+  })
+  ModelsIni.withModels(data, ["/m/Tuned-Q4_K_M.gguf", "/m/Fresh-Q8_0.gguf", ""])
+  assert.strictEqual(data.models["/m/Tuned-Q4_K_M.gguf"].common.gpuLayers, "8")
+  assert.strictEqual(data.models["/m/Fresh-Q8_0.gguf"].common.alias, "fresh")
+  const ini = ModelsIni.toRouterIni(data)
+  assert.match(ini, /\[tuned\]\nmodel = \/m\/Tuned-Q4_K_M\.gguf/)
+  assert.match(ini, /\[fresh\]\nmodel = \/m\/Fresh-Q8_0\.gguf/)
+  assert.deepStrictEqual(Object.keys(ModelsIni.withModels(null, ["/a.gguf"]).models), ["/a.gguf"])
+})
+
+test("routerCatalogue maps paths to ids and reports loaded and loading", () => {
+  const raw = JSON.stringify({ data: [
+    { id: "a", status: { value: "unloaded", args: ["bin", "--alias", "a", "--model", "/m/a.gguf"] } },
+    { id: "b", status: { value: "loaded", args: ["bin", "--model", "/m/b.gguf", "--port", "1"] } },
+    { id: "c", status: { value: "loading", args: ["bin", "--model", "/m/c.gguf"] } },
+    { id: "bare", status: { value: "loaded" } },
+    { id: "", status: { value: "loaded", args: [] } },
+    { id: "d", status: { value: "unloaded", failed: true, exit_code: 1, args: ["bin", "--model", "/m/d.gguf"] } }
+  ] })
+  const cat = ModelsIni.routerCatalogue(raw)
+  assert.deepStrictEqual(cat.ids, { "/m/a.gguf": "a", "/m/b.gguf": "b", "/m/c.gguf": "c", "bare": "bare", "/m/d.gguf": "d" })
+  assert.deepStrictEqual(cat.failed, { "/m/d.gguf": 1 })
+  assert.deepStrictEqual(cat.loaded, ["/m/b.gguf", "bare"])
+  assert.deepStrictEqual(cat.loading, ["/m/c.gguf"])
+  assert.strictEqual(ModelsIni.routerCatalogue("not json"), null)
+  assert.deepStrictEqual(ModelsIni.routerCatalogue("{}"), { ids: {}, loaded: [], loading: [], failed: {} })
+})

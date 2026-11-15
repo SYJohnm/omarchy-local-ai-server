@@ -466,8 +466,52 @@ function toRouterIni(iniData) {
   return out
 }
 
+// The preset is the router's whole catalogue, and fromProfiles() only knows
+// models somebody has tuned. A model that was scanned but never touched had no
+// section, so the router answered 404 for it and the panel could not load it.
+// Every scanned model gets a section; an untuned one runs on llama.cpp's
+// defaults.
+function withModels(iniData, modelPaths) {
+  var res = iniData && iniData.models ? iniData : { models: {} }
+  var paths = modelPaths || []
+  for (var i = 0; i < paths.length; i++) {
+    var p = String(paths[i] || "")
+    if (p === "" || res.models[p]) continue
+    res.models[p] = { common: { alias: deriveDefaultAlias(p) }, forks: {} }
+  }
+  return res
+}
+
+// Reads the router's /v1/models answer into what the panel keys on: paths.
+// The running server is the only authority on which id a path answers to --
+// the preset on disk may have been rewritten since launch -- and it lists
+// every entry's argv, loaded or not, so the id of a path is always there.
+function routerCatalogue(raw) {
+  var res = { ids: {}, loaded: [], loading: [], failed: {} }
+  var data
+  try { data = JSON.parse(String(raw || "")) } catch (e) { return null }
+  var list = (data && data.data) || []
+  for (var i = 0; i < list.length; i++) {
+    var id = String(list[i].id || "")
+    var status = list[i].status || {}
+    var args = status.args || []
+    var idx = args.indexOf("--model")
+    var path = idx !== -1 && idx + 1 < args.length ? String(args[idx + 1]) : id
+    if (path === "" || id === "") continue
+    res.ids[path] = id
+    if (status.value === "loaded") res.loaded.push(path)
+    else if (status.value === "loading") res.loading.push(path)
+    // A model whose process died goes back to "unloaded" with the exit code
+    // beside it; that code is the only sign the load was tried and failed.
+    else if (status.failed === true) res.failed[path] = Number(status.exit_code) || 0
+  }
+  return res
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
+    withModels: withModels,
+    routerCatalogue: routerCatalogue,
     deriveDefaultAlias: deriveDefaultAlias,
     parse: parse,
     serialize: serialize,

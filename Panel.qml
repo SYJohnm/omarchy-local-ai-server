@@ -2613,6 +2613,17 @@ Panel {
   // Last model a router poll saw as loaded, so the UI follows load events but
   // does not fight a selection the user just made by hand.
   property string routerLoadedSeen: ""
+  // What the running router says about its catalogue, keyed by model path:
+  // the id each path answers to, and which are resident or on their way in.
+  // A router keeps several models loaded, so "the running model" alone cannot
+  // say whether a given row is loaded.
+  property var routerIds: ({})
+  property var routerLoadedPaths: []
+  property var routerLoadingPaths: []
+  // A load/unload asked for before the catalogue was read, and the path of
+  // the last load asked for, until the router says how it ended.
+  property var routerPending: null
+  property string routerAwaiting: ""
 
   // Set when the file on disk is present but could not be read. Every write is
   // refused while it is set, so a broken file is never saved over; the panel
@@ -3393,6 +3404,10 @@ Panel {
       else if (root.configChanged) root.switchServer()
     }
     function model(path: string): void { root.selectActiveModel(path) }
+    // Router mode only: ask the running router to load or unload one model,
+    // the same request the model list's Load/Unload makes.
+    function load(path: string): void { root.routerLoad(path) }
+    function unload(path: string): void { root.routerUnload(path) }
 
     // Per-instance and companion control, so a keybinding or a script can
     // drive the servers the Server page shows rows for -- not just the first
@@ -4552,6 +4567,13 @@ Panel {
       // The INI is written by the launch script itself so the preset matches
       // the profiles the page holds right now, not whatever was saved last.
       var iniData = ModelsIni.fromProfiles(root.profiles, root.currentModel())
+      // Tuned or not, every scanned model belongs in the catalogue: a model
+      // without a section is one the router cannot load under any name.
+      // Only .gguf files: an ollama blob is a model too, but its name is a
+      // digest, which is no id to hand a client.
+      ModelsIni.withModels(iniData, root.modelOptions
+        .map(function(o) { return String(o.value) })
+        .filter(function(p) { return /\.gguf$/i.test(p) }))
       // Mode "auto" means "the projector sitting beside the model", which only
       // the model scan can resolve -- so it is handed to the serialiser per
       // entry. Without it, router mode emitted no projector for an auto model
@@ -5054,6 +5076,11 @@ Panel {
   function resetMetrics() {
     root.runningModel = ""
     root.routerLoadedSeen = ""
+    root.routerIds = ({})
+    root.routerLoadedPaths = []
+    root.routerLoadingPaths = []
+    root.routerPending = null
+    root.routerAwaiting = ""
     root.tokensPerSec = 0
     root.ppActive = false
     root.ppPercent = 0
@@ -5336,28 +5363,102 @@ Panel {
       onStreamFinished: {
         var raw = String(text || "").trim()
         if (raw === "") return // keep the last known state on a failed poll
-        var data
-        try { data = JSON.parse(raw) } catch (e) { return }
-        var list = (data && data.data) || []
-        for (var i = 0; i < list.length; i++) {
-          if (list[i].status && list[i].status.value === "loaded") {
-            // Prefer the on-disk path: the rest of the widget keys on paths.
-            var args = list[i].status.args || []
-            var idx = args.indexOf("--model")
-            var loaded = idx !== -1 && idx + 1 < args.length
-              ? String(args[idx + 1]) : String(list[i].id || "")
-            // Follow load events (request-driven in router mode): the picker
-            // and tuning page move to the model the server actually loaded.
-            if (loaded !== "" && loaded !== root.routerLoadedSeen) {
-              root.routerLoadedSeen = loaded
-              if (root.selectedModel !== loaded) root.selectModel(loaded)
-            }
-            root.runningModel = loaded
-            return
+        var cat = ModelsIni.routerCatalogue(raw)
+        if (!cat) return
+        root.routerIds = cat.ids
+        root.routerLoadedPaths = cat.loaded
+        root.routerLoadingPaths = cat.loading
+        // A request made before the first poll had no id to send.
+        if (root.routerPending) {
+          var pending = root.routerPending
+          root.routerPending = null
+          root.routerRequest(pending.action, pending.path)
+        }
+        // The load answer only says "accepted". A model whose process then
+        // died is back to unloaded with an exit code, and saying nothing left
+        // the row sitting on Load as if it had never been pressed.
+        var asked = root.routerAwaiting
+        if (asked !== "" && cat.loading.indexOf(asked) === -1) {
+          if (cat.loaded.indexOf(asked) !== -1) root.routerAwaiting = ""
+          else if (cat.failed[asked] !== undefined) {
+            root.routerAwaiting = ""
+            root.lastError = Model.baseName(asked) + " failed to load (exit " + cat.failed[asked] + "). See Logs."
           }
         }
-        root.routerLoadedSeen = ""
-        root.runningModel = ""
+        if (cat.loaded.length === 0) {
+          root.routerLoadedSeen = ""
+          root.runningModel = ""
+          return
+        }
+        // Several models can be resident. The one the picker is on speaks for
+        // the server when it is among them; otherwise the first loaded does.
+        var loaded = cat.loaded.indexOf(root.selectedModel) !== -1
+          ? root.selectedModel : cat.loaded[0]
+        // Follow load events (request-driven in router mode): the picker
+        // and tuning page move to the model the server actually loaded.
+        if (loaded !== root.routerLoadedSeen) {
+          root.routerLoadedSeen = loaded
+          if (root.selectedModel !== loaded) root.selectModel(loaded)
+        }
+        root.runningModel = loaded
+      }
+    }
+  }
+
+  // Loading in router mode is a request to the running server, not a restart:
+  // the router owns one process per model and starts or stops it on demand.
+  function routerRequest(action, path) {
+    if (!root.routerMode || routerActionProc.running) return
+    if (!root.running && !root.starting) return
+    var id = root.routerIds[path]
+    if (!root.running || (!id && Object.keys(root.routerIds).length === 0)) {
+      // Still starting, or up but its catalogue not read yet: hold the request
+      // for the first poll rather than dropping it or calling the model
+      // unknown.
+      root.routerPending = { action: action, path: path }
+      if (root.running && !routerProc.running) routerProc.running = true
+      return
+    }
+    if (!id) {
+      // Scanned after this server started, so it is not in its catalogue.
+      root.lastError = Model.baseName(path) + " is not in the running router's catalogue. Restart the server to add it."
+      return
+    }
+    root.lastError = ""
+    routerActionProc.action = action
+    routerActionProc.model = path
+    routerActionProc.command = ["curl", "-s", "-m", "10", "-X", "POST",
+      "http://" + root.host + ":" + root.port + "/models/" + action,
+      "-H", "Content-Type: application/json",
+      "-d", JSON.stringify({ model: id })]
+    routerActionProc.running = true
+    root.handleServerLine("[router] " + action + " requested: " + Model.baseName(path))
+    if (action === "load") {
+      root.routerLoadingPaths = root.routerLoadingPaths.concat([path])
+      root.routerAwaiting = path
+    }
+  }
+  function routerLoad(path) { root.routerRequest("load", path) }
+  function routerUnload(path) { root.routerRequest("unload", path) }
+
+  Process {
+    id: routerActionProc
+    property string action: ""
+    property string model: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var answer = null
+        try { answer = JSON.parse(String(text || "")) } catch (e) { answer = null }
+        if (!answer || answer.success !== true) {
+          var why = answer && answer.error && answer.error.message
+            ? String(answer.error.message) : "no answer from the server"
+          root.lastError = "Could not " + routerActionProc.action + " " +
+            Model.baseName(routerActionProc.model) + ": " + why
+        }
+        // The answer only says the request was accepted; the poll says what
+        // actually became resident.
+        if (!routerProc.running) routerProc.running = true
       }
     }
   }
@@ -8569,6 +8670,8 @@ Panel {
                         readonly property bool isDir: node.type === "dir"
                         readonly property bool current: !isDir && node.path === root.launchModel
                         readonly property bool open: isDir && root.expandedModelDirs[node.path] === true
+                        readonly property bool routerLoaded: !isDir && root.routerLoadedPaths.indexOf(node.path) !== -1
+                        readonly property bool routerLoading: !isDir && root.routerLoadingPaths.indexOf(node.path) !== -1
 
                         width: modelColumn.width
                         height: root.rowHeight
@@ -8615,15 +8718,34 @@ Panel {
                               text: "Start"
                               onClicked: root.startServer()
                             }
+                            // One server, one model: another model means a
+                            // restart. Switch only shows when a restart is
+                            // actually on offer -- it used to show for an
+                            // adopted server too, and did nothing.
                             TextAction {
-                              visible: !isDir && current && root.running && root.runningModel !== node.path
+                              visible: !isDir && current && root.running && !root.routerMode &&
+                                       root.runningModel !== node.path && root.configChanged
                               text: "Switch"
                               onClicked: root.switchServer()
                             }
                             TextAction {
-                              visible: !isDir && current && root.running && root.runningModel === node.path
+                              visible: !isDir && current && root.running && !root.routerMode &&
+                                       root.runningModel === node.path
                               text: "Unload"
                               onClicked: root.stopServer()
+                            }
+                            // A router loads and unloads models while it
+                            // runs, so the row asks it to -- no restart, and
+                            // unloading one model leaves the server up.
+                            TextAction {
+                              visible: !isDir && current && root.running && root.routerMode && !routerLoaded
+                              text: routerLoading ? "Loading…" : "Load"
+                              onClicked: if (!routerLoading) root.routerLoad(node.path)
+                            }
+                            TextAction {
+                              visible: !isDir && current && root.running && root.routerMode && routerLoaded
+                              text: "Unload"
+                              onClicked: root.routerUnload(node.path)
                             }
                           }
                         }
