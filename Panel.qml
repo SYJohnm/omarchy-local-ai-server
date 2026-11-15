@@ -1713,6 +1713,8 @@ Panel {
   // bar fell back to a rateless poll percentage between log lines.
   property bool ppFromLog: false
   property var promptBatch: null
+  // { task, total }: the token count of the prompt that request is reading.
+  property var promptTotal: null
   property bool ppActive: false
   property var lastDecodeSample: null
   property var lastPromptSample: null
@@ -5417,6 +5419,19 @@ Panel {
     root.routerLoadedPaths.length > 0 ? String(root.routerIds[root.routerLoadedPaths[0]] || "") : ""
 
   Process {
+    id: promptLenProc
+    command: ["python3", root.pluginDir + "/prompt_len.py", "http://" + root.host + ":" + root.port]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var parts = String(text).trim().split(/\s+/)
+        var total = parseInt(parts[1], 10)
+        if (isFinite(total) && total > 0) root.promptTotal = { task: parseInt(parts[0], 10), total: total }
+      }
+    }
+  }
+
+  Process {
     id: slotsProc
     command: ["curl", "-s", "-m", "1",
       Backends.loadedModelsUrl("llamacpp", root.host, root.port)
@@ -5690,7 +5705,11 @@ Panel {
       }
       root.promptBatch = { task: batch.task, done: batch.done, t: at }
       root.ppActive = true
-      root.ppPercent = -1
+      // The log never says how long the prompt is; prompt_len.py asks once
+      // per request, and until it answers there is a rate and no percentage.
+      var known = root.promptTotal && root.promptTotal.task === batch.task && root.promptTotal.total > 0
+      root.ppPercent = known ? Math.min(99, batch.done / root.promptTotal.total * 100) : -1
+      if (!known && !promptLenProc.running) promptLenProc.running = true
       root.ppFromLog = true
       return
     }

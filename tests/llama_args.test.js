@@ -201,3 +201,11 @@ test("two instances of the same model and tuning differ only in the port", () =>
   const b = argv(tuning, { port: 8081 }).args
   assert.deepStrictEqual(a.filter(x => x !== "8080"), b.filter(x => x !== "8081"))
 })
+
+test("--jinja is passed only to a build where it is opt-in", () => {
+  const optIn = Object.assign({}, FULL_BUILD, { flags: FULL_BUILD.flags.concat(["--jinja"]) })
+  const onByDefault = Object.assign({}, FULL_BUILD, { flags: FULL_BUILD.flags.concat(["--jinja", "--no-jinja"]) })
+  assert.ok(argv({}, { build: optIn }).args.includes("--jinja"))
+  assert.ok(!argv({}, { build: onByDefault }).args.includes("--jinja"))
+  assert.ok(!argv().args.includes("--jinja"))
+})

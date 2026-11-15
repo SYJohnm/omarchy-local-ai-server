@@ -119,6 +119,12 @@ function build(cfg) {
     "--metrics"
   ]
 
+  // ik_llama.cpp keeps the Jinja template engine opt-in and answers a request
+  // carrying tools with "tools param requires --jinja flag". Builds where it
+  // is already the default list --no-jinja beside it and need nothing.
+  var known = (buildDesc && buildDesc.flags) || []
+  if (known.indexOf("--jinja") !== -1 && known.indexOf("--no-jinja") === -1) args.push("--jinja")
+
   // Every flag a built-in control owns is emitted only while no added
   // parameter has taken it over. Emitting both is how a launch line ended up
   // carrying two "--load-mode mmap": llama.cpp keeps the last occurrence, so
