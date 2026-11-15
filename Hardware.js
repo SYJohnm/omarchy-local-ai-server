@@ -213,18 +213,32 @@ function suggestContextSize(hw, cfg) {
 // throughput but cost VRAM proportionally, so small cards get llama.cpp's
 // conservative defaults rather than the 1024 that was tuned for this
 // author's rig.
-function suggestBatchSize(hw) {
+function suggestBatchSize(hw, cfg) {
   if (!hasGpu(hw)) return 512
   var usable = hw.vramMb - reservedVramMb(hw.vramMb)
-  if (usable < 4096) return 512
-  if (usable < 12288) return 1024
-  return 2048
+  var batch = usable < 4096 ? 512 : (usable < 12288 ? 1024 : 2048)
+  // The logical batch only has to be at least the micro-batch it is cut into.
+  return Math.max(batch, suggestUbatchSize(hw, cfg))
 }
 
-function suggestUbatchSize(hw) {
-  var batch = suggestBatchSize(hw)
-  // ubatch above 512 rarely helps and raises peak compute-buffer size.
-  return Math.min(512, batch)
+// With MoE experts kept in RAM the GPU does the prompt's dense work one
+// micro-batch at a time, so the micro-batch is what sets prefill speed -- and
+// the experts leaving VRAM is what makes room for a bigger one.
+//
+// Measured on a 4 GB GTX 1650, Qwen3.6-35B-A3B Q4_K_M, --cpu-moe, llama.cpp
+// 1.0.0, a 2 707-token prompt: ubatch 512 -> 57 t/s, 1024 -> 81 t/s, 2048 ->
+// 91 t/s. Generation speed does not move. At a 100k context 1024 is the
+// largest that still loads on that card (2048 fits at 64k but not at 100k),
+// so a small card gets 1024, the size that holds at either context.
+function suggestUbatchSize(hw, cfg) {
+  if (!hasGpu(hw)) return 512
+  if (cfg && cfg.cpuMoeActive) {
+    var usable = hw.vramMb - reservedVramMb(hw.vramMb)
+    return usable < 4096 ? 1024 : 2048
+  }
+  // Without that, ubatch above 512 rarely helps and raises peak
+  // compute-buffer size.
+  return 512
 }
 
 // Everything the Tuning page prefills, in one call.
@@ -236,8 +250,8 @@ function suggestAll(hw, cfg) {
     gpuLayers: suggestGpuLayers(hw),
     threads: suggestThreads(hw),
     contextSize: suggestContextSize(hw, cfg),
-    batchSize: suggestBatchSize(hw),
-    ubatchSize: suggestUbatchSize(hw),
+    batchSize: suggestBatchSize(hw, cfg),
+    ubatchSize: suggestUbatchSize(hw, cfg),
     cuda: isCuda(hw)
   }
 }

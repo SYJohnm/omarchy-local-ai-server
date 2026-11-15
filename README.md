@@ -420,6 +420,7 @@ qs -p /usr/share/omarchy/shell ipc call local-ai-server repair   # heal the rela
 qs -p /usr/share/omarchy/shell ipc call local-ai-server start
 qs -p /usr/share/omarchy/shell ipc call local-ai-server stop
 qs -p /usr/share/omarchy/shell ipc call local-ai-server model /path/to/model.gguf
+qs -p /usr/share/omarchy/shell ipc call local-ai-server build /path/to/llama-server # the build the selected model runs on; "" for automatic
 qs -p /usr/share/omarchy/shell ipc call local-ai-server load /path/to/model.gguf    # router mode: load without a restart
 qs -p /usr/share/omarchy/shell ipc call local-ai-server unload /path/to/model.gguf  # router mode: unload, server stays up
 qs -p /usr/share/omarchy/shell ipc call local-ai-server restart  # apply changes; again to force

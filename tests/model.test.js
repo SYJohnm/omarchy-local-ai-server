@@ -454,6 +454,13 @@ test("suggestions adapt to the machine", () => {
   assert.strictEqual(Hardware.suggestBatchSize(RIG_4GB), 512)
   assert.strictEqual(Hardware.suggestBatchSize(BIG_GPU), 2048)
   assert.ok(Hardware.suggestUbatchSize(BIG_GPU) <= 512)
+  // Experts in RAM: the micro-batch sets prefill speed, so it goes up -- to
+  // the size that still loads at a 100k context on a small card.
+  assert.strictEqual(Hardware.suggestUbatchSize(RIG_4GB, { cpuMoeActive: true }), 1024)
+  assert.strictEqual(Hardware.suggestBatchSize(RIG_4GB, { cpuMoeActive: true }), 1024)
+  assert.strictEqual(Hardware.suggestUbatchSize(BIG_GPU, { cpuMoeActive: true }), 2048)
+  assert.strictEqual(Hardware.suggestUbatchSize(RIG_4GB), 512)
+  assert.strictEqual(Hardware.suggestAll(RIG_4GB, { cpuMoeActive: true }).ubatchSize, 1024)
 })
 
 test("CUDA env vars are gated on an actual NVIDIA GPU", () => {

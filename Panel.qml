@@ -3404,6 +3404,12 @@ Panel {
       else if (root.configChanged) root.switchServer()
     }
     function model(path: string): void { root.selectActiveModel(path) }
+    // The build the selected model runs on, as the build picker sets it; an
+    // empty path goes back to automatic. A path that is not a detected build
+    // is ignored rather than stored as a choice nothing can launch.
+    function build(path: string): void {
+      if (path === "" || Backends.findBuild(root.llamaBuilds, path)) root.llamaBuild = path
+    }
     // Router mode only: ask the running router to load or unload one model,
     // the same request the model list's Load/Unload makes.
     function load(path: string): void { root.routerLoad(path) }
