@@ -366,14 +366,34 @@ var ROUTER_ZERO_IS_DEFAULT = {
 
 // Renders the plugin data ("fromProfiles" output shape) as a llama.cpp router
 // preset INI, one section per model keyed by its alias.
-function toRouterIni(iniData) {
+//
+// opts.binary is the build the router is launched with. Tuning is stored per
+// build as well as per model -- that is where context, batch and cache types
+// usually live, since builds differ in what they accept -- and the router
+// runs every model on that one binary, so its per-build tuning is exactly the
+// tuning that applies. Without it a model tuned only per build reached the
+// router with llama.cpp's defaults. Tuning kept for another build stays out:
+// an option this binary does not know stops the model from loading.
+// opts.cacheTypes, when given, is what that build accepts for the KV cache; a
+// type from another fork is dropped the same way.
+function toRouterIni(iniData, opts) {
   var out = "version = 1\n"
   if (!iniData || !iniData.models) return out
+  var binary = String((opts && opts.binary) || "")
+  var cacheTypes = opts && opts.cacheTypes && opts.cacheTypes.length ? opts.cacheTypes : null
 
   var seenAliases = {}
   for (var modelPath in iniData.models) {
     var entry = iniData.models[modelPath]
-    var tuning = entry.common || {}
+    var tuning = {}
+    var common = entry.common || {}
+    for (var ck in common) tuning[ck] = common[ck]
+    var perBuild = binary !== "" && entry.forks ? entry.forks[binary] : null
+    if (perBuild) for (var fk in perBuild) tuning[fk] = perBuild[fk]
+    if (cacheTypes) {
+      if (cacheTypes.indexOf(String(tuning.cacheTypeK)) === -1) delete tuning.cacheTypeK
+      if (cacheTypes.indexOf(String(tuning.cacheTypeV)) === -1) delete tuning.cacheTypeV
+    }
     // An alias set by hand in models.ini -- which the README invites -- went
     // in untouched, so "my model" or "gemma[v2]" produced a section an INI
     // parser reads differently or rejects, and that model answered to no name
@@ -458,9 +478,6 @@ function toRouterIni(iniData) {
       }
     }
 
-    // shortcut: fork-specific (per-build) tuning is not emitted -- the router
-    // runs one binary for every model. Upgrade if the router learns per-model
-    // binaries.
   }
 
   return out

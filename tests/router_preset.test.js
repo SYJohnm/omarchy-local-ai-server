@@ -198,3 +198,30 @@ test("routerCatalogue maps paths to ids and reports loaded and loading", () => {
   assert.strictEqual(ModelsIni.routerCatalogue("not json"), null)
   assert.deepStrictEqual(ModelsIni.routerCatalogue("{}"), { ids: {}, loaded: [], loading: [], failed: {} })
 })
+
+test("the router's own build contributes its per-build tuning, another build's does not", () => {
+  const M = "/m/Moe-Q4_K_M.gguf"
+  const data = ModelsIni.fromProfiles({
+    ["llamacpp::" + M]: { alias: "moe", llamaBuild: "/b/upstream" },
+    ["llamacpp::" + M + "::build::/b/upstream"]: {
+      contextSize: "100000", ubatchSize: "1024", cacheTypeK: "q4_0", cacheTypeV: "q4_0", cpuMoe: true
+    },
+    ["llamacpp::" + M + "::build::/b/fork"]: { contextSize: "65536", cacheTypeK: "turbo4", cacheTypeV: "turbo3" }
+  })
+  const own = ModelsIni.toRouterIni(data, { binary: "/b/upstream", cacheTypes: ["f16", "q4_0"] })
+  assert.match(own, /ctx-size = 100000/)
+  assert.match(own, /ubatch-size = 1024/)
+  assert.match(own, /cache-type-k = q4_0/)
+  assert.match(own, /cpu-moe = true/)
+  assert.doesNotMatch(own, /turbo|65536/)
+
+  // No binary named: only what is common to every build, as before.
+  const bare = ModelsIni.toRouterIni(data)
+  assert.doesNotMatch(bare, /ctx-size|cache-type|cpu-moe/)
+
+  // The fork's tuning on the fork; a cache type the build lacks is dropped.
+  const fork = ModelsIni.toRouterIni(data, { binary: "/b/fork", cacheTypes: ["f16", "turbo4"] })
+  assert.match(fork, /ctx-size = 65536/)
+  assert.match(fork, /cache-type-k = turbo4/)
+  assert.doesNotMatch(fork, /cache-type-v/)
+})

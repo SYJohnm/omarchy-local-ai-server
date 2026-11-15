@@ -4586,7 +4586,12 @@ Panel {
       // while the direct launch passed --mmproj, and vision silently stopped
       // working for that model behind the router.
       for (var mp in iniData.models) iniData.models[mp].autoMmproj = root.mmprojFor(mp)
-      var iniText = ModelsIni.toRouterIni(iniData)
+      // The router runs every model on this one build, so each model's tuning
+      // for this build goes in with it -- and nothing kept for another build.
+      var iniText = ModelsIni.toRouterIni(iniData, {
+        binary: root.launchLlamaBinary,
+        cacheTypes: root.resolvedBuild ? root.resolvedBuild.cacheTypes : null
+      })
       var rArgs = ModelsIni.routerLaunchArgs(root.launchLlamaBinary, root.host, root.port,
                                              root.routerPresetPath, {
         extraPieces: root.extraArgTokens()
