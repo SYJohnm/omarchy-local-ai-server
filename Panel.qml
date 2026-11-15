@@ -1066,9 +1066,9 @@ Panel {
         root.paramCatalogue = Params.parse(root.backend, text)
         // Register flag aliases for supportsFlag (étape 7)
         Backends.registerFlagAliases("--gpu-layers", ["--gpu-layers", "-ngl"])
-        Backends.registerFlagAliases("--cache-type-k", ["--cache-type-k", "--ctx-k"])
-        Backends.registerFlagAliases("--cache-type-v", ["--cache-type-v", "--ctx-v"])
-        Backends.registerFlagAliases("--load-mode", ["--load-mode", "-m"])
+        Backends.registerFlagAliases("--cache-type-k", ["--cache-type-k", "-ctk"])
+        Backends.registerFlagAliases("--cache-type-v", ["--cache-type-v", "-ctv"])
+        Backends.registerFlagAliases("--load-mode", ["--load-mode", "-lm"])
         Backends.registerFlagAliases("--mmproj-offload", ["--mmproj-offload"])
         root.catalogueLoading = false
       }
@@ -1634,6 +1634,7 @@ Panel {
   property bool slotsBusy: false
   property int slotsProcessing: 0
   property real slotsSeenAtMs: 0
+  property real drainStartedAtMs: 0
   readonly property bool switching: root.running && root.restartPhase !== ""
   readonly property string switchPhase: root.switching ? root.restartPhase : ""
   // Waits for everything the argv depends on to be detected -- otherwise an
@@ -1711,6 +1712,7 @@ Panel {
   // this, but at ubatch 2048 a batch takes longer than the window, so the
   // bar fell back to a rateless poll percentage between log lines.
   property bool ppFromLog: false
+  property var promptBatch: null
   property bool ppActive: false
   property var lastDecodeSample: null
   property var lastPromptSample: null
@@ -3408,7 +3410,10 @@ Panel {
     // empty path goes back to automatic. A path that is not a detected build
     // is ignored rather than stored as a choice nothing can launch.
     function build(path: string): void {
-      if (path === "" || Backends.findBuild(root.llamaBuilds, path)) root.llamaBuild = path
+      // Stored under the build's listed path: profiles are keyed by it, and a
+      // symlinked build named by its real path would launch on defaults.
+      var found = Backends.findBuild(root.llamaBuilds, path)
+      if (path === "" || found) root.llamaBuild = found ? found.path : ""
     }
     // Router mode only: ask the running router to load or unload one model,
     // the same request the model list's Load/Unload makes.
@@ -4395,9 +4400,22 @@ Panel {
     }
   }
 
+  // ik_llama.cpp has no --models-preset: launched as a router it exits on the
+  // unknown flag, so say which setting is in the way instead.
+  readonly property string routerBlocker:
+    root.backend === "llamacpp" && root.routerMode
+      && !Backends.supportsFlag(root.resolvedBuild, "--models-preset")
+      ? ((root.resolvedBuild && root.resolvedBuild.fork) || "This build")
+        + " has no router mode — turn Router off or pick another build"
+      : ""
+
   function startServer() {
     if (root.backend !== "ollama" && !root.routerMode && !root.launchModel) {
       root.lastError = "Pick a model first"
+      return
+    }
+    if (root.routerBlocker !== "") {
+      root.lastError = root.routerBlocker
       return
     }
     if (root.activeBinary === "") {
@@ -4660,8 +4678,16 @@ Panel {
     return script
   }
 
+  // Unknown after a shell restart, which then counts as a change: the wait
+  // costs nothing unless such sockets are actually there.
+  property string lastLaunchBinary: ""
+
   function launchServerProcess() {
     var script = root.buildBackendScript()
+    // shortcut: primary server only, extra instances keep their own ports and rarely change build.
+    if (root.backend === "llamacpp" && root.lastLaunchBinary !== root.activeBinary)
+      script = Backends.portSettleScript(root.port) + script
+    root.lastLaunchBinary = root.activeBinary
 
     // Detach so the server outlives `omarchy restart shell`, which runs
     // `quickshell kill`. A systemd transient unit is preferred over bare
@@ -4897,6 +4923,9 @@ Panel {
   // current flags. Returns at once; restartDrainTimer does the waiting.
   function switchServer() {
     if (!root.configChanged) return
+    // Checked before the stop, so a restart that cannot start again leaves
+    // the running server alone.
+    if (root.routerBlocker !== "") { root.lastError = root.routerBlocker; return }
     root.lastError = ""
     root.restartIdleTicks = 0
     // ollama has no /slots; waiting for a fresh poll would never finish.
@@ -4907,6 +4936,7 @@ Panel {
       return
     }
     root.restartPhase = "draining"
+    root.drainStartedAtMs = Date.now()
     root.handleServerLine("[restart] requested: " + Model.baseName(root.launchModel) +
                           " — waiting for running requests to finish")
     restartDrainTimer.restart()
@@ -4927,7 +4957,15 @@ Panel {
     onTriggered: {
       if (root.restartPhase !== "draining" || !root.running) { stop(); root.restartPhase = ""; return }
       var fresh = Date.now() - root.slotsSeenAtMs < 1500
-      root.restartIdleTicks = fresh && !root.slotsBusy ? root.restartIdleTicks + 1 : 0
+      // A router answers /slots with 400 (no model named), whatever the
+      // Router setting says now, so no poll ever lands and this waited for
+      // ever. A server that cannot say it is busy cannot be drained.
+      // shortcut: such a restart cuts requests in flight, drain per loaded model if that bites.
+      if (Date.now() - Math.max(root.slotsSeenAtMs, root.drainStartedAtMs) > 5000) {
+        root.finishRestart()
+        return
+      }
+      root.restartIdleTicks = fresh && !root.slotsBusy && !root.ppActive ? root.restartIdleTicks + 1 : 0
       if (root.restartIdleTicks >= 2) root.finishRestart()
     }
   }
@@ -5097,6 +5135,7 @@ Panel {
     root.ppPercent = 0
     root.ppTokensPerSec = 0
     root.ppFromLog = false
+    root.promptBatch = null
     root.lastDecodeSample = null
     root.lastPromptSample = null
     root.loadedModelInfo = ""
@@ -5182,9 +5221,33 @@ Panel {
         // A start that has not answered yet is the startup timeout's business,
         // and a stop in progress is expected to stop answering.
         if (!root.running || root.starting || root.stopping || root.expectedStop) return
-        root.healthFailures += 1
-        if (Instances.healthVerdict({ running: true, failures: root.healthFailures }) === "gone")
-          root.reportServerGone()
+        // Silence from a unit of ours is busy or hung, and its CPU time says
+        // which: ik_llama.cpp answers nothing for the 12 s a 2048-token batch
+        // takes, and three missed polls took down a server mid-prompt.
+        if (root.ownsUnit) { if (!unitCpuProc.running) unitCpuProc.running = true; return }
+        root.healthMissed()
+      }
+    }
+  }
+
+  function healthMissed() {
+    root.healthFailures += 1
+    if (Instances.healthVerdict({ running: true, failures: root.healthFailures }) === "gone")
+      root.reportServerGone()
+  }
+
+  property real unitCpuNs: 0
+  Process {
+    id: unitCpuProc
+    command: ["systemctl", "--user", "show", "-p", "CPUUsageNSec", "--value", root.activeUnitName]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var ns = Number(String(text || "").trim())
+        var working = isFinite(ns) && ns > root.unitCpuNs
+        if (isFinite(ns)) root.unitCpuNs = ns
+        if (working) root.healthFailures = 0
+        else if (root.running && !root.starting && !root.stopping && !root.expectedStop) root.healthMissed()
       }
     }
   }
@@ -5346,10 +5409,18 @@ Panel {
     onTriggered: if (root.running && !slotsProc.running) slotsProc.running = true
   }
 
+  // A router answers /slots only for a model it is told about (400 without
+  // one), so it is asked about a loaded one: that is what gives router mode
+  // live numbers and lets a restart wait for a request in flight.
+  // shortcut: only the first loaded model is watched, poll each if several run at once.
+  readonly property string routerSlotsModel:
+    root.routerLoadedPaths.length > 0 ? String(root.routerIds[root.routerLoadedPaths[0]] || "") : ""
+
   Process {
     id: slotsProc
     command: ["curl", "-s", "-m", "1",
-      Backends.loadedModelsUrl("llamacpp", root.host, root.port)]
+      Backends.loadedModelsUrl("llamacpp", root.host, root.port)
+        + (root.routerSlotsModel !== "" ? "?model=" + encodeURIComponent(root.routerSlotsModel) : "")]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.handleSlotsResponse(text)
@@ -5518,19 +5589,18 @@ Panel {
 
     var slot = data[0]
     for (var i = 0; i < data.length; i++) {
-      if (data[i].is_processing) { slot = data[i]; break }
+      if (Model.slotBusy(data[i])) { slot = data[i]; break }
     }
 
-    var processing = !!slot.is_processing
+    var processing = Model.slotBusy(slot)
     var busy = 0
-    for (var b = 0; b < data.length; b++) if (data[b].is_processing) busy++
+    for (var b = 0; b < data.length; b++) if (Model.slotBusy(data[b])) busy++
     root.slotsProcessing = busy
     root.slotsBusy = processing
     root.slotsSeenAtMs = Date.now()
     var nPromptTotal = slot.n_prompt_tokens || 0
     var nPromptDone = (slot.n_prompt_tokens_processed || 0) + (slot.n_prompt_tokens_cache || 0)
-    var nextTok = slot.next_token && slot.next_token[0]
-    var nDecoded = (nextTok && nextTok.n_decoded) || 0
+    var nDecoded = Model.slotDecoded(slot)
 
     if (processing && nDecoded === 0 && nPromptTotal > 0) {
       var ppNow = Date.now()
@@ -5568,6 +5638,9 @@ Panel {
       return
     }
 
+    // ik_llama.cpp's /slots reads idle all through ingestion; the log knows.
+    if (root.promptBatch && !processing) return
+    root.promptBatch = null
     root.ppActive = false
     root.ppFromLog = false
     root.lastPromptSample = null
@@ -5606,6 +5679,28 @@ Panel {
     // measured, so they win over the /slots derivation, which reports a
     // percentage with no rate whenever n_prompt_tokens_processed sits still
     // between polls -- which is what a long prompt looks like on this build.
+    // ik_llama.cpp: a rate from where two batches start, no percentage.
+    var batch = Model.parsePromptBatchLine(text)
+    if (batch) {
+      var at = Date.now()
+      var prev = root.promptBatch
+      if (prev && prev.task === batch.task && batch.done > prev.done && at > prev.t) {
+        root.ppTokensPerSec = (batch.done - prev.done) / ((at - prev.t) / 1000)
+        root.lastRateAtMs = at
+      }
+      root.promptBatch = { task: batch.task, done: batch.done, t: at }
+      root.ppActive = true
+      root.ppPercent = -1
+      root.ppFromLog = true
+      return
+    }
+    // The request ended, finished or cancelled.
+    if (root.promptBatch && text.indexOf("slot released") !== -1) {
+      root.promptBatch = null
+      root.ppActive = false
+      root.ppFromLog = false
+    }
+
     var progress = Model.parsePromptProgressLine(text)
     if (progress) {
       root.ppActive = true
@@ -6158,9 +6253,30 @@ Panel {
             return
           }
           if (!inst.running || inst.starting || inst.stopping || inst.expectedStop) return
-          inst.healthFailures += 1
-          if (Instances.healthVerdict({ running: true, failures: inst.healthFailures }) === "gone")
-            inst.markGone(inst.title + " stopped answering on " + inst.healthUrl)
+          // Same as the primary: the unit's CPU time tells busy from hung.
+          if (inst.ownsUnit) { if (!inst.ownUnitCpu.running) inst.ownUnitCpu.running = true; return }
+          inst.healthMissed()
+        }
+      }
+    }
+
+    function healthMissed() {
+      inst.healthFailures += 1
+      if (Instances.healthVerdict({ running: true, failures: inst.healthFailures }) === "gone")
+        inst.markGone(inst.title + " stopped answering on " + inst.healthUrl)
+    }
+
+    property real unitCpuNs: 0
+    property Process ownUnitCpu: Process {
+      command: ["systemctl", "--user", "show", "-p", "CPUUsageNSec", "--value", inst.unitName]
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          var ns = Number(String(text || "").trim())
+          var working = isFinite(ns) && ns > inst.unitCpuNs
+          if (isFinite(ns)) inst.unitCpuNs = ns
+          if (working) inst.healthFailures = 0
+          else if (inst.running && !inst.starting && !inst.stopping && !inst.expectedStop) inst.healthMissed()
         }
       }
     }
@@ -6261,12 +6377,11 @@ Panel {
       if (!Array.isArray(data) || data.length === 0) return
 
       var slot = data[0]
-      for (var i = 0; i < data.length; i++) if (data[i].is_processing) { slot = data[i]; break }
-      var processing = !!slot.is_processing
+      for (var i = 0; i < data.length; i++) if (Model.slotBusy(data[i])) { slot = data[i]; break }
+      var processing = Model.slotBusy(slot)
       var promptTotal = slot.n_prompt_tokens || 0
       var promptDone = (slot.n_prompt_tokens_processed || 0) + (slot.n_prompt_tokens_cache || 0)
-      var next = slot.next_token && slot.next_token[0]
-      var decoded = (next && next.n_decoded) || 0
+      var decoded = Model.slotDecoded(slot)
       var now = Date.now()
 
       if (processing && decoded === 0 && promptTotal > 0) {
@@ -6705,7 +6820,7 @@ Panel {
             id: ppPctLabel
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            text: root.ppPercent.toFixed(0) + "%"
+            text: root.ppPercent < 0 ? "…" : root.ppPercent.toFixed(0) + "%"
             color: Commons.Color.accent
             font.pixelSize: root.fontSizeSmall
             font.features: root.tabularFigures

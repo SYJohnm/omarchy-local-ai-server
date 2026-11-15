@@ -70,6 +70,33 @@ function parsePromptProgressLine(line) {
   return res
 }
 
+// ik_llama.cpp logs no progress line and its /slots says nothing during
+// ingestion, but it logs where each batch starts:
+//   "INFO [    batch_pending_prompt] kv cache rm [p0, end) | ... id_slot=0 id_task=5 p0=1024"
+// p0 is the tokens ingested so far. The prompt's length is not logged, so
+// callers get a rate out of two of these and no percentage.
+// Returns {task, done} or null.
+function parsePromptBatchLine(line) {
+  var match = String(line || "").match(/batch_pending_prompt\].*\bid_task=(\d+)\s+p0=(\d+)/)
+  return match ? { task: parseInt(match[1], 10), done: parseInt(match[2], 10) } : null
+}
+
+// Whether a /slots entry is working. ik_llama.cpp has no is_processing; its
+// `state` is 1 while generating (and 0 through ingestion, see above).
+function slotBusy(slot) {
+  if (!slot) return false
+  return slot.is_processing !== undefined ? !!slot.is_processing : slot.state === 1
+}
+
+// Tokens generated so far by a /slots entry. llama.cpp wraps next_token in an
+// array, ik_llama.cpp does not -- read as an array it gave 0, and a
+// generation in progress showed as idle.
+function slotDecoded(slot) {
+  var next = slot && slot.next_token
+  if (Array.isArray(next)) next = next[0]
+  return (next && next.n_decoded) || 0
+}
+
 // Generation-speed-only view of parseTimingLine, for callers that only care
 // about tg and want the previous number-or-null shape.
 function parseTokensPerSecond(line) {
@@ -89,6 +116,8 @@ function parseTokensPerSecond(line) {
 function metricText(showMetric, ppActive, ppPercent, tokensPerSec, ppTokensPerSec) {
   if (!showMetric) return ""
   if (ppActive) {
+    // Negative: ingestion is known to be running but not how far it has got.
+    if (ppPercent < 0) return ppTokensPerSec > 0 ? ppTokensPerSec.toFixed(0) + " t/s" : "…"
     var pct = ppPercent.toFixed(0) + "%"
     // No rate on the first poll of an ingestion, and none at all for a prompt
     // that was served entirely from cache: the percentage still says what is
@@ -814,6 +843,9 @@ if (typeof module !== "undefined") {
     stopPlan: stopPlan,
     parseTimingLine: parseTimingLine,
     parsePromptProgressLine: parsePromptProgressLine,
+    parsePromptBatchLine: parsePromptBatchLine,
+    slotBusy: slotBusy,
+    slotDecoded: slotDecoded,
     isSystemdNoise: isSystemdNoise,
     isCoredumpNoise: isCoredumpNoise,
     pickErrorLine: pickErrorLine,

@@ -27,6 +27,7 @@ class H(BaseHTTPRequestHandler):
             sid=int(self.path.split("/")[2].split("?")[0]); path=os.path.join(SLOT_DIR,body["filename"])
             if "action=save" in self.path:
                 open(path,"w").write(json.dumps({"model":NAME,"tokens":TOKENS[sid]}))
+                if os.environ.get("SIDECAR"): open(path+".checkpoints","w").write("c")  # ik_llama.cpp
                 return self.j(200,{"id_slot":sid,"n_saved":TOKENS[sid]})
             data=json.load(open(path))
             if data["model"]!=NAME: return self.j(400,{"error":"model mismatch"})

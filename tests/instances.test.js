@@ -213,6 +213,9 @@ test("what is happening to an instance beats what it is doing", () => {
 
 test("a stopped instance says whether it fell over", () => {
   assert.strictEqual(Instances.stateLabel({ running: false }), "stopped")
+  assert.strictEqual(Instances.stateLabel({ running: true, ppActive: true, ppPercent: -1 }), "reading prompt…")
+  assert.strictEqual(Instances.stateLabel({ running: true, ppActive: true, ppPercent: -1, ppTokensPerSec: 120.4 }),
+    "reading · 120 t/s")
   assert.strictEqual(Instances.stateLabel({ running: false, failed: true }), "crashed")
 })
 

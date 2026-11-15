@@ -40,6 +40,23 @@ test("parseTokensPerSecond stays tg-only", () => {
   assert.strictEqual(Model.parseTokensPerSecond(BARE_PP), null)
 })
 
+test("ik_llama.cpp ingestion is read from where its batches start", () => {
+  // Real line: ik_llama.cpp logs no progress and its /slots reads idle
+  // through ingestion, so this is the only sign a prompt is being processed.
+  const line = 'INFO [    batch_pending_prompt] kv cache rm [p0, end) | tid="140521326419968" timestamp=1794755446 id_slot=0 id_task=5 p0=1024'
+  assert.deepStrictEqual(Model.parsePromptBatchLine(line), { task: 5, done: 1024 })
+  assert.strictEqual(Model.parsePromptBatchLine("slot released | id_task=5 n_past=2770"), null)
+  // No prompt length is logged: a rate, and no made-up percentage.
+  assert.strictEqual(Model.metricText(true, true, -1, 0, 120.4), "120 t/s")
+  assert.strictEqual(Model.metricText(true, true, -1, 0, 0), "…")
+  assert.strictEqual(Model.slotBusy({ state: 1 }), true)
+  assert.strictEqual(Model.slotBusy({ state: 0 }), false)
+  assert.strictEqual(Model.slotBusy({ is_processing: false, state: 1 }), false)
+  assert.strictEqual(Model.slotDecoded({ next_token: { n_decoded: 61 } }), 61, "ik_llama.cpp: an object")
+  assert.strictEqual(Model.slotDecoded({ next_token: [{ n_decoded: 12 }] }), 12, "llama.cpp: an array")
+  assert.strictEqual(Model.slotDecoded({}), 0)
+})
+
 test("parsePromptProgressLine reads live ingestion progress", () => {
   // Real line from llama-server while ingesting a long prompt; /slots reports
   // the same sweep with n_prompt_tokens_processed flat between batches, which

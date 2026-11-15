@@ -247,8 +247,10 @@ function stateLabel(inst) {
   if (s.starting) return "starting…"
   if (!s.running) return s.failed ? "crashed" : "stopped"
   if (s.ppActive) {
-    var pct = Math.round(Number(s.ppPercent) || 0) + "%"
     var pp = Number(s.ppTokensPerSec) || 0
+    // Negative: ingesting, but the build does not say how far (ik_llama.cpp).
+    if (Number(s.ppPercent) < 0) return pp > 0 ? "reading · " + pp.toFixed(0) + " t/s" : "reading prompt…"
+    var pct = Math.round(Number(s.ppPercent) || 0) + "%"
     return pp > 0 ? pct + " · " + pp.toFixed(0) + " t/s" : pct
   }
   var tg = Number(s.tokensPerSec) || 0

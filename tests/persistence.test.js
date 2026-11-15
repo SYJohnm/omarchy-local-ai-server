@@ -134,3 +134,16 @@ test("mergeBuilds does not prune when the scan reported nothing", () => {
   const stale = { path: "/home/u/gone/llama-server", real: "/home/u/gone/llama-server", missing: true }
   assert.strictEqual(B.mergeBuilds([stale], [], []).length, 1)
 })
+
+// llama.cpp and ik_llama.cpp cannot bind a port the other one just left: for
+// 60 s the start failed three times and was reported as a crash loop.
+test("the port-settle prefix is valid shell and returns at once on a quiet port", () => {
+  const { execFileSync } = require("node:child_process")
+  const prefix = B.portSettleScript(1)
+  assert.match(prefix, /sport = :1'/)
+  const started = Date.now()
+  execFileSync("bash", ["-c", prefix + "true"])
+  assert.ok(Date.now() - started < 900, "waited on a port with nothing lingering")
+  assert.strictEqual(B.portSettleScript("8080; rm -rf ~"), B.portSettleScript(8080), "port is parsed, not pasted")
+  assert.strictEqual(B.portSettleScript(""), "")
+})

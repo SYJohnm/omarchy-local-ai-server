@@ -331,9 +331,28 @@ test("a configured fork path that disappeared is reported as missing", () => {
     const entry = builds.find((b) => b.path === gone)
     assert.ok(entry, "missing configured path was silently dropped")
     assert.strictEqual(entry.missing, true)
-    assert.strictEqual(entry.fork, "missing")
+    // Named after its folder; `missing` already says the rest.
+    assert.strictEqual(entry.fork, "gone")
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ik_llama.cpp could not be identified in the sandbox, so approving it removed
+// it from the scan and the panel kept the stale "needs approval" row, with the
+// trust button next to "trusted".
+test("an approved build that cannot be identified stays listed", () => {
+  const home = tmpdir()
+  try {
+    const dud = path.join(home, "dud", "llama-server")
+    fs.mkdirSync(path.dirname(dud), { recursive: true })
+    fs.writeFileSync(dud, "#!/bin/sh\nexit 1\n", { mode: 0o755 })
+    const entry = probe(home, ["--trust", dud]).find((b) => b.path === dud)
+    assert.ok(entry, "an approved build vanished from the list")
+    assert.strictEqual(entry.fork, "unsupported")
+    assert.ok(!entry.needsApproval, "still asks for approval after being trusted")
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
   }
 })
 

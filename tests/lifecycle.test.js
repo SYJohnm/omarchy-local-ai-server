@@ -142,6 +142,18 @@ test("save writes one file per non-empty slot and no stray .tmp", async (t) => {
   assert.deepStrictEqual(fs.readdirSync(dir).sort(), ["A.gguf.slot0.bin"])
 })
 
+// ik_llama.cpp writes "<file>.checkpoints" beside the save. Left under the
+// .tmp name it is not found on restore, and the whole prompt is reprocessed.
+test("save carries a server's companion files through the rename", async (t) => {
+  const dir = tmpDir()
+  fs.writeFileSync(path.join(dir, "A.gguf.slot0.bin.stale"), "from another build")
+  const srv = await startFake(t, "A", dir, { SIDECAR: "1" })
+  await post(srv.port)
+  slotKv("save", srv.port, dir, "A.gguf")
+  assert.deepStrictEqual(fs.readdirSync(dir).sort(),
+    ["A.gguf.slot0.bin", "A.gguf.slot0.bin.checkpoints"])
+})
+
 test("a saved cache and its directory are private", async (t) => {
   const dir = tmpDir()
   const srv = await startFake(t, "A", dir)

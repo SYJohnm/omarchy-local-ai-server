@@ -343,8 +343,12 @@ def gpu_backend(path):
     # ELF's own string table, so reading the file answers it -- reporting CUDA
     # as "CPU" sent people to the wrong build for the one reason they keep
     # several.
+    # An uninstalled CMake tree is a third layout: the backend is inside a
+    # plain libggml.so under build/ggml/src (ik_llama.cpp), so that is read too.
+    files = [os.path.realpath(path),
+             os.path.join(os.path.dirname(dirs[0]), "ggml", "src", "libggml.so")]
     for needle, label in GPU_SONAMES:
-        if contains(os.path.realpath(path), needle):
+        if any(contains(f, needle) for f in files):
             return label
     return "CPU"
 
@@ -448,6 +452,11 @@ def describe(path, confine=True):
     # confine=False is for a build that cleared the gate on a machine with no
     # bwrap: an install location, where a package manager put the binary.
     box = os.path.dirname(os.path.realpath(path)) if confine else None
+    # A CMake tree that was built but not installed keeps its libraries beside
+    # their sources (ik_llama.cpp: build/src/libllama.so), not in build/bin, so
+    # binding bin alone made the loader fail and the build look unidentifiable.
+    if box and os.path.isfile(os.path.join(os.path.dirname(box), "CMakeCache.txt")):
+        box = os.path.dirname(box)
     # The sandbox binds the directory the binary really lives in, so it has to
     # be invoked by that path too: ~/.local/bin/llama-server pointing into
     # ~/llamacpp-0.9.0/bin does not exist inside, and the failure to exec is
@@ -456,9 +465,15 @@ def describe(path, confine=True):
     version_out = run([exe, "--version"], confine=box)
     if version_out is None:
         return None
-    m = re.search(r"version:\s*(\S+)\s*\(build\s+(\d+),\s*commit\s+([0-9a-f]+)\)", version_out)
+    m = re.search(r"version:\s*(\S+)\s*\((?:build\s+(\d+),\s*commit\s+)?([0-9a-f]+)\)", version_out)
     help_out = run([exe, "--help"], confine=box) or ""
     flag_list = flags(help_out)
+    if m and not flag_list:
+        # One retry: a --help lost to a busy machine left the build listed with
+        # no flags, which reads as "accepts everything", and ik_llama.cpp was
+        # then launched with a --load-mode it does not have.
+        help_out = run([exe, "--help"], confine=box) or ""
+        flag_list = flags(help_out)
     # A wrong-architecture binary can be run through a binfmt handler that
     # prints its own error and still exits 0. It has no llama.cpp version and
     # no llama.cpp flags; do not offer it as a build.
@@ -487,7 +502,7 @@ def describe(path, confine=True):
         "fork": fork,
         "repo": remote,
         "version": m.group(1) if m else "",
-        "build": m.group(2) if m else "",
+        "build": (m.group(2) or "") if m else "",
         "commit": (m.group(3) if m else git(root, "rev-parse", "--short", "HEAD") if root else "")[:9],
         "date": git(root, "log", "-1", "--format=%cs") if root else "",
         "gpu": gpu_backend(path),
@@ -585,7 +600,10 @@ def main():
             "why": h["why"],
         })
 
-    for path in extras:
+    # Approved paths too: one that cleared the gate and then could not be
+    # identified was dropped here, so the panel kept its stale "needs
+    # approval" row and showed the trust button beside "trusted".
+    for path in extras + [os.path.expanduser(p) for p in approved]:
         real = os.path.realpath(path)
         if real in seen:
             continue
@@ -594,7 +612,8 @@ def main():
         builds.append({
             "path": path,
             "real": real,
-            "fork": "missing" if not exists else "unsupported",
+            # Named after its folder: the row already says "missing" on the right.
+            "fork": dir_fork(path) if not exists else "unsupported",
             "repo": "",
             "version": "",
             "build": "",

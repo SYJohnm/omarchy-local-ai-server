@@ -310,6 +310,22 @@ function envPrefix(env, quote) {
 // after a shell restart, since the original stdout pipe is gone by then.
 // setsid is the fallback when systemd is unavailable: it detaches the
 // process but leaves no way to read its output back.
+// Shell prefix that waits for connections the previous server closed to leave
+// the port. TIME_WAIT lasts 60 s from the stop; 75 leaves a margin, since a
+// loop of exactly 60 ended a second early and the bind still failed once.
+//
+// llama.cpp binds with SO_REUSEADDR and ik_llama.cpp with SO_REUSEPORT, and
+// Linux lets a bind past a TIME_WAIT socket only when both sides set the same
+// one. So for 60 s after one stops, the other gets "couldn't bind" -- three
+// times, which the unit's restart count reads as a crash loop. The same build
+// starting again is not affected, so callers add this only on a build change.
+function portSettleScript(port) {
+  var p = parseInt(port, 10)
+  if (!isFinite(p) || p <= 0) return ""
+  return "for i in $(seq 75); do ss -Htan state time-wait 'sport = :" + p +
+         "' 2>/dev/null | grep -q . || break; sleep 1; done; "
+}
+
 function detachedCommand(hasSystemdRun, unitName, script) {
   // Prompt-cache slot files hold the prompt's token ids. Launch under a
   // private umask so a server cannot write them group/world-readable. The
@@ -685,6 +701,7 @@ if (typeof module !== "undefined") {
     systemoneLaunchArgs: systemoneLaunchArgs,
     envPrefix: envPrefix,
     detachedCommand: detachedCommand,
+    portSettleScript: portSettleScript,
     takeoverStopCommand: takeoverStopCommand,
     modelsDirFromUnitEnvironment: modelsDirFromUnitEnvironment,
     unitName: unitName,

@@ -20,13 +20,12 @@ or restored only costs a cold start and must never block a stop or a start.
 """
 
 import argparse
+import http.client
 import json
 import os
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 # One slow slot used to hold Stop for two minutes, and four slots for eight.
 # The cache is a convenience; a stop must finish even when the server is
@@ -81,16 +80,27 @@ def with_model(url, model):
 
 def call(url, method="GET", body=None, timeout=10):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+    u = urllib.parse.urlsplit(url)
+    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    # Not urlopen: it sends "Connection: close", so the server closes first and
+    # its port sits in TIME_WAIT for 60 s, which blocks the next build's bind
+    # (llama.cpp binds with SO_REUSEADDR, ik_llama.cpp with SO_REUSEPORT).
+    # Keep-alive plus closing from this side leaves nothing on the server port.
+    conn = cls(u.netloc, timeout=timeout)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(read_body(resp, resp.headers) or b"null")
-    except urllib.error.HTTPError as e:
-        try:
-            return e.code, json.loads(read_body(e, e.headers) or b"null")
-        except ValueError:
-            return e.code, None
+        conn.request(method, (u.path or "/") + ("?" + u.query if u.query else ""),
+                     body=data, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            try:
+                return resp.status, json.loads(read_body(resp, resp.headers) or b"null")
+            except ValueError:
+                return resp.status, None
+        return resp.status, json.loads(read_body(resp, resp.headers) or b"null")
+    except http.client.HTTPException as e:
+        raise OSError(str(e) or type(e).__name__)
+    finally:
+        conn.close()
 
 
 def slot_ids(base, model=""):
@@ -128,6 +138,24 @@ def save(base, slot_dir, prefix, model=""):
         n = int(data.get("n_saved") or 0) if status == 200 and isinstance(data, dict) else 0
         tmp_path = os.path.join(slot_dir, tmp)
         try:
+            # ik_llama.cpp writes companions beside the file it was asked for
+            # ("<file>.checkpoints", "<file>.tokens.json"). Left under the .tmp
+            # name they are not found on restore, and without its checkpoints
+            # that server reprocesses the whole prompt. They follow the rename;
+            # the previous save's are dropped first, so a file from another
+            # build is never paired with these.
+            for entry in os.listdir(slot_dir):
+                if entry.startswith(name + ".") and not entry.startswith(tmp):
+                    os.unlink(os.path.join(slot_dir, entry))
+            for entry in os.listdir(slot_dir):
+                if entry.startswith(tmp + "."):
+                    src = os.path.join(slot_dir, entry)
+                    if n > 0:
+                        dst = os.path.join(slot_dir, name + entry[len(tmp):])
+                        os.replace(src, dst)
+                        os.chmod(dst, 0o600)
+                    else:
+                        os.unlink(src)
             if n > 0:
                 final_path = os.path.join(slot_dir, name)
                 os.replace(tmp_path, final_path)
