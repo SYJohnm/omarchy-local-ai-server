@@ -1676,6 +1676,7 @@ Panel {
         root.activeSystemoneBinary, root.systemoneModel, root.host, root.port,
         expandPath(root.slotSaveDir),
         {
+          builds: root.llamaBuilds,
           ngl: root.gpuLayers,
           cacheTypeK: root.cacheTypeK,
           cacheTypeV: root.cacheTypeV,
@@ -4643,6 +4644,7 @@ Panel {
         root.port,
         expandPath(root.slotSaveDir),
         {
+          builds: root.llamaBuilds,
           ngl: root.gpuLayers,
           cacheTypeK: root.cacheTypeK,
           cacheTypeV: root.cacheTypeV,
@@ -6025,6 +6027,7 @@ Panel {
       var args = inst.decision
         ? Backends.systemoneLaunchArgs(inst.binary, inst.model, root.host, inst.port,
                                        expandPath(root.slotSaveDir), {
+            builds: root.llamaBuilds,
             ngl: inst.tuning.gpuLayers,
             cacheTypeK: inst.tuning.cacheTypeK,
             cacheTypeV: inst.tuning.cacheTypeV,

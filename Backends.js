@@ -418,6 +418,10 @@ function journalCommand(backendId, unitName, ownsUnit, tailLines) {
 function systemoneLaunchArgs(binary, selectedModel, host, port, slotSaveDir, cfg) {
   cfg = cfg || {}
   var isOverridden = typeof cfg.propOverridden === "function" ? cfg.propOverridden.bind(cfg) : function() { return false }
+  // A flag this build's --help does not list is dropped, as the chat launch
+  // does: ik_llama.cpp exits on "--load-mode" and the companion never started.
+  var build = findBuild(cfg.builds, binary)
+  var has = function(flag) { return supportsFlag(build, flag) }
   var args = [
     binary,
     "--model", selectedModel,
@@ -434,16 +438,16 @@ function systemoneLaunchArgs(binary, selectedModel, host, port, slotSaveDir, cfg
     args.push("--gpu-layers", String(ngl))
   }
   if (!isOverridden("cacheTypeK") && cfg.cacheTypeK)
-    args.push("--cache-type-k", cfg.cacheTypeK)
+    if (has("--cache-type-k")) args.push("--cache-type-k", cfg.cacheTypeK)
   if (!isOverridden("cacheTypeV") && cfg.cacheTypeV)
-    args.push("--cache-type-v", cfg.cacheTypeV)
+    if (has("--cache-type-v")) args.push("--cache-type-v", cfg.cacheTypeV)
   if (!isOverridden("loadMode") && cfg.loadMode)
-    args.push("--load-mode", cfg.loadMode)
+    if (has("--load-mode")) args.push("--load-mode", cfg.loadMode)
   if (!isOverridden("threads") && isFinite(cfg.threads) && cfg.threads > 0)
     args.push("--threads", String(cfg.threads))
-  if (!isOverridden("cpuMoe") && cfg.cpuMoe) args.push("--cpu-moe")
-  if (!isOverridden("nCpuMoe") && cfg.nCpuMoe) args.push("--n-cpu-moe", cfg.nCpuMoe)
-  if (!isOverridden("parallel") && cfg.parallel) args.push("--parallel", cfg.parallel)
+  if (has("--cpu-moe") && !isOverridden("cpuMoe") && cfg.cpuMoe) args.push("--cpu-moe")
+  if (has("--n-cpu-moe") && !isOverridden("nCpuMoe") && cfg.nCpuMoe) args.push("--n-cpu-moe", cfg.nCpuMoe)
+  if (has("--parallel") && !isOverridden("parallel") && cfg.parallel) args.push("--parallel", cfg.parallel)
   if (!isOverridden("systemoneCtx") && cfg.systemoneCtx && parseInt(cfg.systemoneCtx, 10) > 0)
     args.push("--ctx-size", cfg.systemoneCtx)
 

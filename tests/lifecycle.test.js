@@ -272,3 +272,14 @@ test("buildLabel names fork, short commit, date and GPU", () => {
   assert.strictEqual(Backends.buildLabel({ fork: "llama.cpp (system package)", gpu: "CPU" }),
     "llama.cpp (system package) · CPU")
 })
+
+test("systemoneLaunchArgs drops a flag the companion's build does not list", () => {
+  const builds = [{ path: "/ik/llama-server", real: "/ik/llama-server", flags: ["--threads", "--gpu-layers"] }]
+  const cfg = { loadMode: "auto", cacheTypeK: "f16", threads: 4, builds }
+  const ik = Backends.systemoneLaunchArgs("/ik/llama-server", "/m.gguf", "127.0.0.1", 8081, "/s", cfg)
+  assert.ok(!ik.includes("--load-mode") && !ik.includes("--cache-type-k"))
+  assert.ok(ik.includes("--threads"))
+  // An unknown build keeps everything, as before.
+  const other = Backends.systemoneLaunchArgs("/x/llama-server", "/m.gguf", "127.0.0.1", 8081, "/s", cfg)
+  assert.ok(other.includes("--load-mode"))
+})
