@@ -211,3 +211,63 @@ test("another backend's tuning stays out of the router preset", () => {
   assert.ok(!ini.includes("32768"), ini)
   assert.ok(!ini.includes("expert"), ini)
 })
+
+// ---- One field for the model's name ----
+
+test("the Model alias row reaches router mode", () => {
+  // It did not. toRouterIni read `alias` -- models.ini's own invention,
+  // derived from the file name -- while the row writes modelAlias and the
+  // direct launch passes that to --alias. So a name typed in the row was
+  // honoured by a direct llama-server and ignored behind the router, which
+  // answered to the derived name with nothing saying so.
+  const ini = ModelsIni.toRouterIni(ModelsIni.fromProfiles({
+    "llamacpp::/m/Qwen3.8-35B-A3B-Q4_K_M.gguf": { modelAlias: "mine", contextSize: "4096" }
+  }, ""))
+  assert.ok(ini.includes("[mine]"), ini)
+  assert.ok(!ini.includes("[qwen3.8-35b-a3b]"), ini)
+})
+
+test("a legacy alias that only repeats the file name is dropped, not pinned", () => {
+  // That is what the old code wrote for every model, so it decides nothing.
+  // Keeping it would pin the name into the profile, and a file renamed later
+  // would go on answering to its old one.
+  const back = ModelsIni.toProfiles(ModelsIni.parse(ModelsIni.serialize(ModelsIni.fromProfiles({
+    "llamacpp::/m/Qwen3.8-35B-A3B-Q4_K_M.gguf": { alias: "qwen3.8-35b-a3b", threads: "4" }
+  }, ""))))
+  const p = back["llamacpp::/m/Qwen3.8-35B-A3B-Q4_K_M.gguf"]
+  assert.strictEqual(p.alias, undefined)
+  assert.ok(!p.modelAlias)
+  assert.strictEqual(p.threads, "4")
+  // And the name it answers to does not move: the fallback derives the same.
+  assert.ok(ModelsIni.toRouterIni(ModelsIni.fromProfiles(back, "")).includes("[qwen3.8-35b-a3b]"))
+})
+
+test("a legacy alias somebody chose is migrated into the row's field", () => {
+  // From a profiles store written by an older version...
+  const fromStore = ModelsIni.toProfiles(ModelsIni.parse(ModelsIni.serialize(ModelsIni.fromProfiles({
+    "llamacpp::/m/a.gguf": { alias: "chosen-by-hand", threads: "4" }
+  }, ""))))
+  assert.strictEqual(fromStore["llamacpp::/m/a.gguf"].modelAlias, "chosen-by-hand")
+  assert.strictEqual(fromStore["llamacpp::/m/a.gguf"].alias, undefined)
+
+  // ...and from a file written before the two were reconciled, or by hand
+  // from the example the README used to carry.
+  const fromFile = ModelsIni.toProfiles(ModelsIni.parse(
+    '[models."/m/a.gguf"]\nalias = chosen-by-hand\nthreads = 4\n'))
+  assert.strictEqual(fromFile["llamacpp::/m/a.gguf"].modelAlias, "chosen-by-hand")
+  assert.strictEqual(fromFile["llamacpp::/m/a.gguf"].alias, undefined)
+
+  // The row wins over the legacy key when a profile carries both.
+  const both = ModelsIni.toProfiles(ModelsIni.parse(
+    '[models."/m/a.gguf"]\nalias = old\nmodel_alias = new\n'))
+  assert.strictEqual(both["llamacpp::/m/a.gguf"].modelAlias, "new")
+})
+
+test("an empty profile stops coming back", () => {
+  // The alias was invented for every profile, so a model whose tuning was all
+  // cleared still had a section, which parsed to a profile holding nothing --
+  // enough for the panel to offer to reset it. Nothing is written for it now.
+  const written = ModelsIni.serialize(ModelsIni.fromProfiles({ "llamacpp::/m/a.gguf": {} }, ""))
+  assert.ok(!written.includes("/m/a.gguf"), written)
+  assert.deepStrictEqual(ModelsIni.toProfiles(ModelsIni.parse(written)), {})
+})

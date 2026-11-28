@@ -43,6 +43,12 @@ sous plafond 12 Go). Ce qui reste ouvert :
       (`[models.rustingstrata."/chemin"]`, `[models.systemone."/chemin"]`), donc
       une édition à la main atteint le bon profil. ollama reste dehors : son
       réglage est de l'environnement et son modèle un tag, pas un chemin.
+- [x] ~~Deux champs pour l'alias~~ — `alias` (inventé par `models.ini`, dérivé
+      du nom de fichier) et `modelAlias` (la ligne du panneau) ne se parlaient
+      pas : le lancement direct lisait l'un, le mode routeur l'autre. Un seul
+      champ maintenant, `model_alias`, et l'ancienne clé y est migrée sauf
+      quand elle ne répète que le nom dérivé. Vérifié sur les profils de cette
+      machine : aucun identifiant de modèle ne change en mode routeur.
 - [ ] **Pas de catalogue de paramètres** pour ces deux backends : `Params.parse`
       ne connaît que l'aide de `llama-server` et les variables d'ollama, donc le
       sélecteur « ajouter un paramètre » est vide chez eux (volontaire).

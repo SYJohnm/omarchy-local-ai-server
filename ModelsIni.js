@@ -3,7 +3,7 @@
 // Structure in models.ini:
 //
 // [models."/path/to/model.gguf"]
-// alias = qwen-3.8-35b
+// model_alias = qwen-3.8-35b
 // preferred_build = /path/to/llama-server
 // gpu_layers = -1
 // threads = 4
@@ -250,6 +250,26 @@ function serializeValue(val) {
   return s
 }
 
+// ---- One field for the model's name ----
+//
+// There were two. `alias` was models.ini's own invention, written for every
+// model from the file name; `modelAlias` is what the panel's "Model alias" row
+// writes and what every launch path passes to --alias. Nothing reconciled
+// them, so toRouterIni read `alias` and the direct launch read `modelAlias`:
+// a name typed in the row reached a direct llama-server and router mode
+// answered to the derived one instead, with nothing saying so.
+//
+// `modelAlias` is the one that stays, because it is the one with a control.
+// An old key migrates into it -- unless it is only what the file name derives
+// to, which is what the old code wrote for every model and decides nothing.
+// Pinning that would make a renamed file keep answering to its old name.
+function adoptLegacyAlias(target, value, modelPath) {
+  var legacy = String(value === undefined || value === null ? "" : value).trim()
+  if (legacy === "" || legacy === deriveDefaultAlias(modelPath)) return
+  if (String(target.modelAlias || "").trim() !== "") return
+  target.modelAlias = legacy
+}
+
 // Convert existing profiles (from settings.json) into models.ini structure.
 //
 // Every backend whose model is a path gets a section, not just llama.cpp:
@@ -275,11 +295,6 @@ function fromProfiles(profilesStore, defaultModel) {
     if (modelPath === "") continue
 
     var slot = slotFor(res.models, modelPath, backend, true)
-    // The alias is llama.cpp's own default for the model and has always been
-    // written for it; the other backends get one only if their profile holds
-    // one, so an untuned model does not gain a section per backend.
-    if (backend === DEFAULT_BACKEND && res.models[modelPath].common.alias === undefined)
-      res.models[modelPath].common.alias = deriveDefaultAlias(modelPath)
 
     if (parts.length === 2) {
       for (var prop in val) {
@@ -287,6 +302,8 @@ function fromProfiles(profilesStore, defaultModel) {
         // the same field on the way back.
         if (prop === "llamaBuild") {
           if (val[prop]) slot.common.preferredBuild = val[prop]
+        } else if (prop === "alias") {
+          adoptLegacyAlias(slot.common, val[prop], modelPath)
         } else {
           slot.common[prop] = val[prop]
         }
@@ -313,6 +330,8 @@ function toProfiles(iniData) {
     if (slot.common) {
       for (var k in slot.common) {
         if (k === "preferredBuild") commonObj.llamaBuild = slot.common[k]
+        // A file written by an older version, or by hand from its example.
+        else if (k === "alias") adoptLegacyAlias(commonObj, slot.common[k], modelPath)
         else commonObj[k] = slot.common[k]
       }
     }
@@ -381,15 +400,17 @@ function resolveModelTuning(iniData, modelPath, chosenBuild) {
     }
   }
 
-  // Ensure alias exists
-  if (!merged.alias) {
-    merged.alias = deriveDefaultAlias(modelPath)
-  }
+  // The name this model answers to: the row's field, the legacy key, then
+  // what the file name derives to. Reported under `alias` because that is
+  // the question being answered -- the stored field is modelAlias.
+  var alias = String(merged.modelAlias || "").trim() ||
+              String(merged.alias || "").trim() ||
+              deriveDefaultAlias(modelPath)
 
   return {
     tuning: merged,
     preferredBuild: common.preferredBuild || "",
-    alias: merged.alias
+    alias: alias
   }
 }
 
@@ -485,7 +506,13 @@ function toRouterIni(iniData, opts) {
     // in untouched, so "my model" or "gemma[v2]" produced a section an INI
     // parser reads differently or rejects, and that model answered to no name
     // at all in router mode.
-    var alias = safeAlias(tuning.alias) || deriveDefaultAlias(modelPath)
+    // modelAlias is the field the panel's row writes, and the one the direct
+    // launch passes to --alias. Reading `alias` instead is why a name typed
+    // in that row was honoured by a direct llama-server and ignored here.
+    // `alias` stays as the legacy spelling, for a file written before the two
+    // were reconciled and for data built by hand.
+    var alias = safeAlias(tuning.modelAlias) || safeAlias(tuning.alias) ||
+                deriveDefaultAlias(modelPath)
     // The default alias is the file's base name, so two real models with the
     // same name in different folders collide. Skipping the second dropped it
     // from the preset entirely -- it became unreachable by any name in router

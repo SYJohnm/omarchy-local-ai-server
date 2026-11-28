@@ -209,7 +209,7 @@ always held:
 
 ```ini
 [models."/models/Qwen3.8-35B-A3B-Q4_K_M.gguf"]
-alias = qwen3.8-35b-a3b
+model_alias = qwen3.8-35b-a3b
 preferred_build = /home/u/llama.cpp/build/bin/llama-server
 ctx_size = 65536
 
@@ -232,7 +232,11 @@ threads = 4
 ```
 
 Keys are the snake_case spelling of the control names, and a `::` suffix is a
-build path as above. **ollama is not in this file**: its tuning is environment
+build path as above. `model_alias` is the name the model answers to — the
+**Model alias** row, and the section name in router mode. An older file wrote
+it as `alias`, which is still read: a value somebody chose moves into
+`model_alias`, and one that only repeats what the file name derives to is
+dropped rather than pinned, so a renamed file stops answering to its old name. **ollama is not in this file**: its tuning is environment
 variables and what it loads is a tag rather than a path, so a section keyed by a
 file would misdescribe both — its profiles stay in `settings.json`. A section for
 an unknown backend is dropped rather than carried forward, and emptying a
