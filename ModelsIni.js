@@ -13,6 +13,20 @@
 // cache_type_v = turbo3
 // ctx_size = 95000
 //
+// A section with no backend named is llama.cpp's, which is what every file
+// written before this held and why it stays the spelling with nothing extra
+// in it. The other backends take their id after `models.`:
+//
+// [models.rustingstrata."/path/to/model.gguf"]
+// ctx_size = 32768
+// expert_ram = 9000
+// mmproj_mode = auto
+//
+// [models.systemone."/path/to/decider.gguf"::/home/u/.local/bin/llama-server]
+// threads = 4
+//
+// Every backend whose model is a file on disk is in here, which is the whole
+// set bar ollama -- see BACKENDS_OUT below for why that one is not.
 
 var Profiles = (typeof require !== "undefined") ? require("./Profiles.js") : null
 
@@ -60,14 +74,55 @@ function toCamelCase(str) {
   })
 }
 
+// The backend this file does not describe.
+//
+// ollama's profile is environment variables rather than flags, and the thing
+// it loads is a tag ("qwen3:8b"), not a path -- so a section keyed by a file
+// would be a lie about both. It would also be a hazard: toRouterIni walks
+// `models` and emits one preset section per key, so a tag landing in there
+// becomes a router entry pointing at a model llama.cpp cannot open.
+var BACKENDS_OUT = ["ollama"]
+
+// Sections with no backend named belong to this one, so it is never written
+// with a prefix and a file from before this existed keeps its meaning.
+var DEFAULT_BACKEND = "llamacpp"
+
+function backendIncluded(backend) {
+  return String(backend || "") !== "" && BACKENDS_OUT.indexOf(String(backend)) === -1
+}
+
+// Where one (backend, model) pair's data sits in a parsed structure.
+//
+// llama.cpp keeps the shape every other reader in the plugin already walks --
+// `models[path].common` and `.forks` -- so router mode, resolveModelTuning and
+// withModels are untouched by any of this. The rest hang off the same entry
+// under `backends`, which those readers simply do not look at.
+function slotFor(models, modelPath, backend, create) {
+  var entry = models[modelPath]
+  if (!entry) {
+    if (!create) return null
+    entry = models[modelPath] = { common: {}, forks: {} }
+  }
+  if (String(backend || DEFAULT_BACKEND) === DEFAULT_BACKEND) return entry
+  if (!entry.backends) {
+    if (!create) return null
+    entry.backends = {}
+  }
+  var sub = entry.backends[backend]
+  if (!sub) {
+    if (!create) return null
+    sub = entry.backends[backend] = { common: {}, forks: {} }
+  }
+  return sub
+}
+
 // Parse models.ini content into an object structure
 function parse(content) {
   var lines = String(content || "").split(/\r?\n/)
   var result = {
     models: {}
   }
-  var currentSection = null
-  var currentModel = null
+  var current = null
   var currentFork = null
 
   for (var i = 0; i < lines.length; i++) {
@@ -75,22 +130,25 @@ function parse(content) {
     var line = rawLine.trim()
     if (!line || line.startsWith("#") || line.startsWith(";")) continue
 
-    // Section header: [models."/path/to/model.gguf"] or [models."/path/to/model.gguf"::fork]
-    var secMatch = line.match(/^\[models\."([^"]+)"(?:::([a-zA-Z0-9._\-\/]+))?\]$/)
+    // Section header, with the backend optional before the quoted path:
+    //   [models."/path"]                    llama.cpp, common
+    //   [models."/path"::fork]              llama.cpp, that build
+    //   [models.rustingstrata."/path"]      that backend, common
+    //   [models.polystrata."/path"::fork]   that backend, that build
+    var secMatch = line.match(/^\[models\.(?:([A-Za-z0-9_]+)\.)?"([^"]+)"(?:::([a-zA-Z0-9._\-\/]+))?\]$/)
     if (secMatch) {
-      currentModel = secMatch[1]
-      currentFork = secMatch[2] || ""
-      if (!result.models[currentModel]) {
-        result.models[currentModel] = {
-          common: {},
-          forks: {}
-        }
-      }
+      var backend = secMatch[1] || DEFAULT_BACKEND
+      currentFork = secMatch[3] || ""
+      // An unknown or excluded backend is skipped rather than stored: a
+      // section nothing can launch would otherwise be carried forward and
+      // written back out for ever. currentFork is already set, so the keys
+      // under it fall on the floor with it.
+      current = backendIncluded(backend) ? slotFor(result.models, secMatch[2], backend, true) : null
       continue
     }
 
     // Key-value pair
-    if (currentModel) {
+    if (current) {
       var eqIdx = line.indexOf("=")
       if (eqIdx !== -1) {
         var key = line.slice(0, eqIdx).trim()
@@ -114,8 +172,8 @@ function parse(content) {
         }
 
         var propName = toCamelCase(key)
-        var target = currentFork ? (result.models[currentModel].forks[currentFork] = result.models[currentModel].forks[currentFork] || {})
-                                 : result.models[currentModel].common
+        var target = currentFork ? (current.forks[currentFork] = current.forks[currentFork] || {})
+                                 : current.common
         target[propName] = parsedVal
       }
     }
@@ -135,35 +193,46 @@ function serialize(data) {
   var models = (data && data.models) ? data.models : {}
   var modelPaths = Object.keys(models).sort()
 
+  // One (backend, model) pair: its common section, then one per build.
+  // `head` is the section name up to the build suffix.
+  function writeSlot(head, slot) {
+    var common = slot.common || {}
+    var commonKeys = Object.keys(common).sort()
+    var forks = slot.forks || {}
+    var forkNames = Object.keys(forks).sort()
+    // A header with nothing under it and no builds beside it describes no
+    // tuning at all. Writing it anyway is how a model that only has, say, a
+    // RustingStrata profile would come back carrying an empty llama.cpp one
+    // too -- enough for the panel to offer to reset a profile that holds
+    // nothing.
+    if (commonKeys.length === 0 && forkNames.length === 0) return
+    lines.push("[" + head + "]")
+    for (var k = 0; k < commonKeys.length; k++)
+      lines.push(toSnakeCase(commonKeys[k]) + " = " + serializeValue(common[commonKeys[k]]))
+    lines.push("")
+
+    for (var f = 0; f < forkNames.length; f++) {
+      var forkObj = forks[forkNames[f]]
+      lines.push("[" + head + "::" + forkNames[f] + "]")
+      var forkKeys = Object.keys(forkObj).sort()
+      for (var fk = 0; fk < forkKeys.length; fk++)
+        lines.push(toSnakeCase(forkKeys[fk]) + " = " + serializeValue(forkObj[forkKeys[fk]]))
+      lines.push("")
+    }
+  }
+
   for (var i = 0; i < modelPaths.length; i++) {
     var modelPath = modelPaths[i]
     var item = models[modelPath]
-    lines.push("[models.\"" + modelPath + "\"]")
+    // llama.cpp first and unprefixed, so a file this version writes is one an
+    // older one still reads for the backend it knew about.
+    writeSlot("models.\"" + modelPath + "\"", item)
 
-    // Write common properties
-    var common = item.common || {}
-    var commonKeys = Object.keys(common).sort()
-    for (var k = 0; k < commonKeys.length; k++) {
-      var key = commonKeys[k]
-      var val = common[key]
-      lines.push(toSnakeCase(key) + " = " + serializeValue(val))
-    }
-    lines.push("")
-
-    // Write fork-specific sections
-    var forks = item.forks || {}
-    var forkNames = Object.keys(forks).sort()
-    for (var f = 0; f < forkNames.length; f++) {
-      var forkName = forkNames[f]
-      var forkObj = forks[forkName]
-      lines.push("[models.\"" + modelPath + "\"::" + forkName + "]")
-      var forkKeys = Object.keys(forkObj).sort()
-      for (var fk = 0; fk < forkKeys.length; fk++) {
-        var fKey = forkKeys[fk]
-        var fVal = forkObj[fKey]
-        lines.push(toSnakeCase(fKey) + " = " + serializeValue(fVal))
-      }
-      lines.push("")
+    var perBackend = item.backends || {}
+    var ids = Object.keys(perBackend).sort()
+    for (var b = 0; b < ids.length; b++) {
+      if (!backendIncluded(ids[b])) continue
+      writeSlot("models." + ids[b] + ".\"" + modelPath + "\"", perBackend[ids[b]])
     }
   }
 
@@ -181,7 +250,12 @@ function serializeValue(val) {
   return s
 }
 
-// Convert existing profiles (from settings.json) into models.ini structure
+// Convert existing profiles (from settings.json) into models.ini structure.
+//
+// Every backend whose model is a path gets a section, not just llama.cpp:
+// hand-editing this file is how the README invites a model to be tuned, and
+// until this covered the other backends an edit made there reached the
+// llama.cpp profile and silently nothing else.
 function fromProfiles(profilesStore, defaultModel) {
   var res = { models: {} }
   if (!profilesStore || typeof profilesStore !== "object") return res
@@ -191,41 +265,37 @@ function fromProfiles(profilesStore, defaultModel) {
     if (!val || typeof val !== "object") continue
 
     // Key formats:
-    // llamacpp::<modelPath>
-    // llamacpp::<modelPath>::build::<buildPath>
+    // <backend>::<modelPath>
+    // <backend>::<modelPath>::build::<buildPath>
     var parts = rawKey.split("::")
     if (parts.length < 2) continue
     var backend = parts[0]
-    if (backend !== "llamacpp") continue // currently models.ini targets llamacpp models
+    if (!backendIncluded(backend)) continue
     var modelPath = parts[1]
+    if (modelPath === "") continue
 
-    if (!res.models[modelPath]) {
-      res.models[modelPath] = {
-        common: {
-          alias: deriveDefaultAlias(modelPath)
-        },
-        forks: {}
-      }
-    }
+    var slot = slotFor(res.models, modelPath, backend, true)
+    // The alias is llama.cpp's own default for the model and has always been
+    // written for it; the other backends get one only if their profile holds
+    // one, so an untuned model does not gain a section per backend.
+    if (backend === DEFAULT_BACKEND && res.models[modelPath].common.alias === undefined)
+      res.models[modelPath].common.alias = deriveDefaultAlias(modelPath)
 
     if (parts.length === 2) {
-      // Common profile
       for (var prop in val) {
+        // preferred_build reads better in a file than llamaBuild, and it is
+        // the same field on the way back.
         if (prop === "llamaBuild") {
-          if (val[prop]) res.models[modelPath].common.preferredBuild = val[prop]
+          if (val[prop]) slot.common.preferredBuild = val[prop]
         } else {
-          res.models[modelPath].common[prop] = val[prop]
+          slot.common[prop] = val[prop]
         }
       }
     } else if (parts.length === 4 && parts[2] === "build") {
-      var buildPath = parts[3]
-      // Use fork name or short build identifier
-      var forkKey = buildPath
-      var forkObj = res.models[modelPath].forks[forkKey] || {}
-      for (var fProp in val) {
-        forkObj[fProp] = val[fProp]
-      }
-      res.models[modelPath].forks[forkKey] = forkObj
+      var forkKey = parts[3]
+      var forkObj = slot.forks[forkKey] || {}
+      for (var fProp in val) forkObj[fProp] = val[fProp]
+      slot.forks[forkKey] = forkObj
     }
   }
 
@@ -237,26 +307,43 @@ function toProfiles(iniData) {
   var store = {}
   if (!iniData || !iniData.models) return store
 
-  for (var modelPath in iniData.models) {
-    var item = iniData.models[modelPath]
-    var commonKey = "llamacpp::" + modelPath
+  function emit(backend, modelPath, slot) {
+    var commonKey = backend + "::" + modelPath
     var commonObj = {}
-    if (item.common) {
-      for (var k in item.common) {
-        if (k === "preferredBuild") {
-          commonObj.llamaBuild = item.common[k]
-        } else {
-          commonObj[k] = item.common[k]
-        }
+    if (slot.common) {
+      for (var k in slot.common) {
+        if (k === "preferredBuild") commonObj.llamaBuild = slot.common[k]
+        else commonObj[k] = slot.common[k]
       }
     }
     store[commonKey] = commonObj
 
-    if (item.forks) {
-      for (var forkKey in item.forks) {
-        var specKey = commonKey + "::build::" + forkKey
-        store[specKey] = Object.assign({}, item.forks[forkKey])
-      }
+    if (slot.forks) {
+      for (var forkKey in slot.forks)
+        store[commonKey + "::build::" + forkKey] = Object.assign({}, slot.forks[forkKey])
+    }
+  }
+
+  for (var modelPath in iniData.models) {
+    var item = iniData.models[modelPath]
+    var perBackend = item.backends || {}
+    // An empty llama.cpp slot is emitted -- as {}, which clears that
+    // profile. Emptying a section by hand is how the file says "this model
+    // has no tuning", and a reader that skipped it would make the deletion
+    // appear to do nothing until the next save put the old values back.
+    //
+    // Unless the section exists only to carry the sub-sections under it: a
+    // model tuned on RustingStrata alone would otherwise be handed an empty
+    // llama.cpp profile, which the next save writes back out with an alias,
+    // which parses to another empty slot. The file would gain a section and
+    // a write on each of the first few rounds before settling.
+    if (Object.keys(perBackend).length === 0 ||
+        Object.keys(item.common || {}).length > 0 ||
+        Object.keys(item.forks || {}).length > 0)
+      emit(DEFAULT_BACKEND, modelPath, item)
+    for (var id in perBackend) {
+      if (!backendIncluded(id)) continue
+      emit(id, modelPath, perBackend[id])
     }
   }
 

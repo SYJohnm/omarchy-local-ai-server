@@ -38,6 +38,11 @@ sous plafond 12 Go). Ce qui reste ouvert :
 - [ ] **Pas de ligne dédiée** pour `--lock-experts`, `--vram-margin` /
       `--vram-reserve-mib`, `--think`, `--mtp`, `--kv-resident` : ils passent par
       la ligne « Paste args », stockée par modèle comme le reste.
+- [x] ~~`models.ini` ne portait que les profils `llamacpp::`~~ — le fichier
+      porte maintenant une section par backend dont le modèle est un fichier
+      (`[models.rustingstrata."/chemin"]`, `[models.systemone."/chemin"]`), donc
+      une édition à la main atteint le bon profil. ollama reste dehors : son
+      réglage est de l'environnement et son modèle un tag, pas un chemin.
 - [ ] **Pas de catalogue de paramètres** pour ces deux backends : `Params.parse`
       ne connaît que l'aide de `llama-server` et les variables d'ollama, donc le
       sélecteur « ajouter un paramètre » est vide chez eux (volontaire).

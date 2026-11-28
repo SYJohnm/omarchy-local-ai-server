@@ -191,6 +191,53 @@ opens as separate rows. **Paste args** splits a whole command line into the
 rows above and empties itself; an argument no flag claims stays in the field
 and is still passed verbatim.
 
+### Editing profiles by hand
+
+`models.ini` in the state folder is the same tuning as a file. The plugin reads
+it at startup, over what `settings.json` holds, and rewrites it whenever it
+saves its own settings — so a hand edit survives until the next save, and a
+value the panel is holding live wins over the file for that model.
+
+The plugin asks to be told when the file changes, but Omarchy starts its shell
+with `QS_DISABLE_FILE_WATCHER=1`, so in practice **an edit lands on the next
+`omarchy restart shell`** rather than on save. Verified on this build: an edit
+sat unapplied until the shell came back, and applied on the first read after
+it.
+
+A section with no backend named is llama.cpp's, which is what the file has
+always held:
+
+```ini
+[models."/models/Qwen3.8-35B-A3B-Q4_K_M.gguf"]
+alias = qwen3.8-35b-a3b
+preferred_build = /home/u/llama.cpp/build/bin/llama-server
+ctx_size = 65536
+
+[models."/models/Qwen3.8-35B-A3B-Q4_K_M.gguf"::/home/u/turboquant/build/bin/llama-server]
+cache_type_k = turbo4
+```
+
+The other backends take their id after `models.`, so one file can be tuned
+differently per engine — the same model on llama.cpp and on RustingStrata are
+two profiles, which is the point:
+
+```ini
+[models.rustingstrata."/models/Qwen3.8-35B-A3B-Q4_K_M.gguf"]
+ctx_size = 32768
+expert_ram = 9000
+mmproj_mode = auto
+
+[models.systemone."/models/Laya-Q8_0.gguf"]
+threads = 4
+```
+
+Keys are the snake_case spelling of the control names, and a `::` suffix is a
+build path as above. **ollama is not in this file**: its tuning is environment
+variables and what it loads is a tag rather than a path, so a section keyed by a
+file would misdescribe both — its profiles stay in `settings.json`. A section for
+an unknown backend is dropped rather than carried forward, and emptying a
+section is how you clear that profile.
+
 ## Changing something while it runs
 
 Model and tuning are launch flags, so applying a change restarts. Once the page

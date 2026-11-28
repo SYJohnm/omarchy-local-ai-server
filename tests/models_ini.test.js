@@ -110,3 +110,104 @@ test("a file name that cleans to nothing still gets a usable alias", () => {
   const ini = ModelsIni.toRouterIni({ models: { "/m/[[[.gguf": { common: {} } } })
   assert.ok(ini.includes("[model]"), ini)
 })
+
+// ---- Every backend whose model is a file, not just llama.cpp ----
+//
+// models.ini is the watched, hand-editable source of per-model tuning. It
+// carried llama.cpp sections only, so an edit meant for RustingStrata or the
+// decision model reached the llama.cpp profile and silently nothing else.
+
+const MULTI = {
+  "llamacpp::/m/a.gguf": { threads: "4", llamaBuild: "/bin/turbo", cpuMoe: true },
+  "llamacpp::/m/a.gguf::build::/bin/turbo": { cacheTypeK: "turbo4" },
+  "rustingstrata::/m/a.gguf": { contextSize: "32768", expertRam: "9000", modelAlias: "qwen36" },
+  "polystrata::/m/b.gguf": { contextSize: "16384", cacheTypeK: "q8_0" },
+  "systemone::/m/d.gguf": { threads: "4" },
+  "systemone::/m/d.gguf::build::/bin/llama-server": { threads: "2" }
+}
+
+test("a profile for any file-backed backend survives the round trip", () => {
+  const back = ModelsIni.toProfiles(ModelsIni.parse(ModelsIni.serialize(ModelsIni.fromProfiles(MULTI, ""))))
+  // Same model, two backends, two sets of values that must not bleed together.
+  assert.strictEqual(back["rustingstrata::/m/a.gguf"].contextSize, "32768")
+  assert.strictEqual(back["rustingstrata::/m/a.gguf"].expertRam, "9000")
+  assert.strictEqual(back["llamacpp::/m/a.gguf"].threads, "4")
+  assert.strictEqual(back["llamacpp::/m/a.gguf"].contextSize, undefined)
+  // preferred_build reads better in the file; it is llamaBuild on the way back.
+  assert.strictEqual(back["llamacpp::/m/a.gguf"].llamaBuild, "/bin/turbo")
+  assert.strictEqual(back["llamacpp::/m/a.gguf::build::/bin/turbo"].cacheTypeK, "turbo4")
+  assert.strictEqual(back["polystrata::/m/b.gguf"].cacheTypeK, "q8_0")
+  // Per-build sections work for a backend other than llama.cpp too: the
+  // decision model is the one that has builds of its own.
+  assert.strictEqual(back["systemone::/m/d.gguf::build::/bin/llama-server"].threads, "2")
+  // A model tuned on one backend only must not be handed an empty profile on
+  // another: that is a profile the panel then offers to reset, holding nothing.
+  assert.strictEqual(back["llamacpp::/m/b.gguf"], undefined)
+})
+
+test("the file the plugin writes is the file it reads back, first time", () => {
+  // flushSettings writes models.ini and watchChanges reads it straight back
+  // into the profiles it came from. A conversion that is not idempotent turns
+  // that into a write on every round: the first version of this gained an
+  // invented alias section per pass before settling.
+  const first = ModelsIni.serialize(ModelsIni.fromProfiles(MULTI, ""))
+  const second = ModelsIni.serialize(ModelsIni.fromProfiles(ModelsIni.toProfiles(ModelsIni.parse(first)), ""))
+  assert.strictEqual(second, first)
+})
+
+test("a file written before backends had sections still reads as llama.cpp", () => {
+  const old = [
+    '[models."/m/old.gguf"]',
+    'alias = old',
+    'threads = 8',
+    '',
+    '[models."/m/old.gguf"::/bin/turbo]',
+    'cache_type_k = turbo4'
+  ].join("\n")
+  const back = ModelsIni.toProfiles(ModelsIni.parse(old))
+  assert.strictEqual(back["llamacpp::/m/old.gguf"].threads, "8")
+  assert.strictEqual(back["llamacpp::/m/old.gguf::build::/bin/turbo"].cacheTypeK, "turbo4")
+  // And nothing else was invented for it.
+  assert.deepStrictEqual(Object.keys(back).sort(),
+    ["llamacpp::/m/old.gguf", "llamacpp::/m/old.gguf::build::/bin/turbo"])
+})
+
+test("emptying a section by hand still clears that profile", () => {
+  // The header with no keys under it is how the file says "no tuning here".
+  // Reading it as "nothing to say" would leave the old values in place and
+  // put them back on the next save.
+  assert.deepStrictEqual(ModelsIni.toProfiles(ModelsIni.parse('[models."/m/z.gguf"]\n')),
+                         { "llamacpp::/m/z.gguf": {} })
+  assert.deepStrictEqual(ModelsIni.toProfiles(ModelsIni.parse('[models.rustingstrata."/m/z.gguf"]\n')),
+                         { "rustingstrata::/m/z.gguf": {} })
+})
+
+test("ollama is left out of models.ini, in both directions", () => {
+  // Its profile is environment variables, and what it loads is a tag, not a
+  // path -- so a section keyed by a file would misdescribe both. It would
+  // also reach toRouterIni, which emits one preset entry per key: a tag there
+  // is a router section naming a model llama.cpp cannot open.
+  const data = ModelsIni.fromProfiles({
+    "ollama::qwen3:8b": { keepAlive: "5m", contextSize: "8192" },
+    "llamacpp::/m/a.gguf": { threads: "4" }
+  }, "")
+  assert.deepStrictEqual(Object.keys(data.models), ["/m/a.gguf"])
+  assert.ok(!ModelsIni.serialize(data).includes("ollama"))
+  // And a section someone adds by hand is dropped rather than carried forward.
+  const back = ModelsIni.toProfiles(ModelsIni.parse(
+    '[models.ollama."qwen3:8b"]\nkeep_alive = 5m\n'))
+  assert.deepStrictEqual(back, {})
+})
+
+test("another backend's tuning stays out of the router preset", () => {
+  // Router mode is llama.cpp's own; it walks `models` and would otherwise
+  // read whatever sits on the entry.
+  const data = ModelsIni.fromProfiles({
+    "llamacpp::/m/a.gguf": { alias: "a", contextSize: "4096" },
+    "rustingstrata::/m/a.gguf": { contextSize: "32768", expertRam: "9000" }
+  }, "")
+  const ini = ModelsIni.toRouterIni(data)
+  assert.ok(ini.includes("ctx-size = 4096"), ini)
+  assert.ok(!ini.includes("32768"), ini)
+  assert.ok(!ini.includes("expert"), ini)
+})
