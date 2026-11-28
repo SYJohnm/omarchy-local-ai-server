@@ -1736,7 +1736,13 @@ Panel {
       expertRam: root.expertRam,
       alias: String(root.modelAlias).trim() || ModelsIni.deriveDefaultAlias(model),
       mmprojMode: root.mmprojMode,
-      mmproj: expandPath(root.resolvedMmproj),
+      // Resolved from the model being launched, the way buildLlamaArgs does
+      // it: root.resolvedMmproj follows the *selection*, which is the same
+      // file for the primary launch and the wrong one for anything else.
+      // "off" is handled by the builder, which has its own spelling for it.
+      mmproj: root.mmprojMode === "custom"
+        ? expandPath(root.mmprojPath)
+        : expandPath(root.mmprojFor(model)),
       // RustingStrata has no -ngl: --gpu is the whole decision, and it puts
       // the experts that do not fit in VRAM on the CPU by itself. Without a
       // GPU the flag would ask for a device that is not there.

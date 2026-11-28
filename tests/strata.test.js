@@ -7,6 +7,7 @@
 import { test } from "node:test"
 import assert from "node:assert"
 import Backends from "../Backends.js"
+import Model from "../Model.js"
 
 const RS = "/home/u/Assistant/engines/RustingStrata/target/release/rustingstrata"
 const SCRIPT = "/home/u/Assistant/engines/PolyStrata/terminal/strata.py"
@@ -114,6 +115,40 @@ test("RustingStrata: the projector row decides, and 'off' is a value", () => {
 
   const none = Backends.rustingStrataLaunchArgs(RS, MODEL, "h", 1, { mmprojMode: "auto", mmproj: "" })
   assert.ok(!none.includes("--mmproj"))
+})
+
+test("RustingStrata: a projector beside the model is passed, scan to argv", () => {
+  // The chain this covers is the one that went wrong in the field: the file
+  // sits next to the model, the scan finds it, mode is "auto" -- and the
+  // launch line still said "--mmproj none". Testing the two ends together is
+  // what catches a break anywhere along it.
+  const dir = "/models/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive"
+  const weights = dir + "/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf"
+  const projector = dir + "/mmproj-Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-f16.gguf"
+
+  // What the model scan makes of that pair: one model, one projector for the
+  // directory, which is where the "auto" mode reads it from.
+  const scanned = Model.classifyModelFiles([weights, projector])
+  assert.deepEqual(scanned.models, [weights])
+  assert.equal(scanned.visionDirs[dir], projector)
+
+  const args = Backends.rustingStrataLaunchArgs(RS, weights, "127.0.0.1", 8080, {
+    gpu: true, contextSize: "32768",
+    mmprojMode: "auto",
+    mmproj: scanned.visionDirs[Model.dirName(weights)]
+  })
+  assert.equal(argOf(args, "--mmproj"), projector)
+  assert.ok(!args.includes("none"))
+})
+
+test("RustingStrata: a profile with no projector mode still loads one", () => {
+  // A profile written before the Vision row existed carries no mmprojMode at
+  // all. The plugin default is "auto", so the absence has to read as auto --
+  // not as "off", which would silently turn vision off for that model.
+  const args = Backends.rustingStrataLaunchArgs(RS, MODEL, "h", 1, {
+    mmproj: "/models/mmproj.gguf"
+  })
+  assert.equal(argOf(args, "--mmproj"), "/models/mmproj.gguf")
 })
 
 test("RustingStrata: an added parameter takes its flag over", () => {
