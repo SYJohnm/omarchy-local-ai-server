@@ -33,7 +33,11 @@ var FIELDS = [
   // speculative decoding -- and the rest are happier on upstream.
   "llamaBuild",
   // User-defined or auto-derived model alias (e.g. for --alias and OpenAI API)
-  "modelAlias"
+  "modelAlias",
+  // Host RAM, in MB, the engine may hold for the experts that do not fit in
+  // VRAM. RustingStrata and PolyStrata only: it is the one number that decides
+  // whether a 21 GB MoE model runs or swaps on a 16 GB machine.
+  "expertRam"
 ]
 
 // Page state: the rows removed from Tuning, the optional rows added to it, the
@@ -54,6 +58,7 @@ var DEFAULTS = {
   parallel: "", reasoningPreserve: "default",
   mmprojMode: "auto", mmprojPath: "", mmprojOffload: "off",
   extraArgs: "", keepAlive: "", extraEnv: "", llamaBuild: "", modelAlias: "",
+  expertRam: "",
   hiddenBuiltins: [], shownOptionals: [], builtinStash: {}, customParams: []
 }
 

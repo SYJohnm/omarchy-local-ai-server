@@ -13,6 +13,38 @@
 > Autrement dit, « le relais est retiré » reste vrai, mais « le panneau ne lance
 > qu'un llama-server direct » ne l'est plus. README.md décrit les deux modes.
 
+## RustingStrata et PolyStrata — ajoutés (2026-11-28)
+
+Deux backends à part entière, vérifiés sur la machine : RustingStrata sert une
+requête avec l'argv que produit `Backends.rustingStrataLaunchArgs`, PolyStrata
+avec le run-config et le script que produit `buildBackendScript` (pic 9,7 Go
+sous plafond 12 Go). Ce qui reste ouvert :
+
+- [ ] **Débit en direct.** RustingStrata n'a pas de `GET /slots` et ne journalise
+      aucune ligne de timing : `metricsMode: "none"`, la barre montre l'état et
+      pas de t/s. Son `/metrics` Prometheus porte pourtant tout
+      (`strata_completion_tokens_total`, `strata_busy`, `strata_expert_hits_total`) :
+      un troisième lecteur de métriques, qui échantillonne ces compteurs, donnerait
+      un vrai taux de décodage. PolyStrata : `/slots` porte `is_processing` (donc
+      occupé/libre et le drain au redémarrage marchent) mais pas `next_token`,
+      donc pas de taux non plus.
+- [ ] **Cache de prompt.** Les deux ont `POST /slots/{id}?action=save|restore`,
+      mais `slot_kv.py` énumère les slots par `GET /slots`, que RustingStrata n'a
+      pas ; côté PolyStrata la clé `slot_save_path` du run-config n'est pas encore
+      écrite. D'où `slotKv` absent des deux.
+- [ ] **Marqueur de processus.** PolyStrata est lancé par un `exec` nu : renommer
+      `argv[0]` vide `sys.executable` et son front ne retrouve plus son venv. Sans
+      systemd-run, le repli `pgrep`/`pkill` par marqueur ne le voit donc pas.
+- [ ] **Pas de ligne dédiée** pour `--lock-experts`, `--vram-margin` /
+      `--vram-reserve-mib`, `--think`, `--mtp`, `--kv-resident` : ils passent par
+      la ligne « Paste args », stockée par modèle comme le reste.
+- [ ] **Pas de catalogue de paramètres** pour ces deux backends : `Params.parse`
+      ne connaît que l'aide de `llama-server` et les variables d'ollama, donc le
+      sélecteur « ajouter un paramètre » est vide chez eux (volontaire).
+- [ ] Non essayé : `rustingstrata calibrate`, la vision sur ces moteurs, un
+      fichier plus petit (UD-Q3_K_M), et RustingStrata avec `--k`/`--v` sur GPU
+      (acceptés en CPU, mais `--kv` est documenté « GPU »).
+
 ## Retirement du relais Python — étapes 1 à 4 terminées (2026-11-05)
 
 Fait, d'après PLAN.md : le panneau ne lance plus de relais Python intermédiaire.

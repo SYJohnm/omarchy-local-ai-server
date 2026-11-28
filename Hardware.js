@@ -272,6 +272,7 @@ if (typeof module !== "undefined") {
   module.exports = {
     parseProbe: parseProbe,
     isCuda: isCuda,
+    hasGpu: hasGpu,
     suggestGpuLayers: suggestGpuLayers,
     suggestThreads: suggestThreads,
     kvBytesPerToken: kvBytesPerToken,

@@ -114,6 +114,16 @@ Panel {
   readonly property string configuredModelsDir: setting("modelsDir", "")
   readonly property string configuredSystemoneBinary: setting("systemoneBinary", "")
   readonly property string configuredSystemoneModelsDir: setting("systemoneModelsDir", "")
+  // RustingStrata's binary and PolyStrata's Python front. Blank means
+  // "auto-detect" as above; neither project installs itself system-wide, so
+  // the probe looks in the checkouts as well as on PATH.
+  readonly property string configuredStrataBinary: setting("strataBinary", "")
+  readonly property string configuredPolyBinary: setting("polyBinary", "")
+  // Memory cap, in GB, for every server this widget starts. Blank leaves the
+  // unit uncapped. A model larger than the machine's RAM does not fail on its
+  // own -- it swaps until the desktop stops answering -- so this is the one
+  // setting that keeps a wrong choice recoverable. See memoryProperties.
+  readonly property string memoryLimitGb: setting("memoryLimitGb", "")
   // Blank means "use the preferred llama-server", the same binary the chat
   // backend runs. A separate build only matters for a fork.
   // ---- Decision model (System One), running alongside the chat server ----
@@ -254,6 +264,8 @@ Panel {
 
   property string detectedLlamaBinary: ""
   property string detectedOllamaBinary: ""
+  property string detectedStrataBinary: ""
+  property string detectedPolyBinary: ""
   // Model directories found by the capability probe. Read by the Model page
   // and by model discovery; persisted rather than re-derived every load.
   property var detectedModelDirs: []
@@ -265,7 +277,14 @@ Panel {
 
   readonly property string llamaBinary: configuredLlamaBinary !== "" ? expandPath(configuredLlamaBinary) : detectedLlamaBinary
   readonly property string ollamaBinary: configuredOllamaBinary !== "" ? expandPath(configuredOllamaBinary) : detectedOllamaBinary
-  readonly property string activeBinary: root.backend === "ollama" ? root.ollamaBinary : (root.backend === "systemone" ? root.activeSystemoneBinary : root.launchLlamaBinary)
+  readonly property string strataBinary: configuredStrataBinary !== "" ? expandPath(configuredStrataBinary) : detectedStrataBinary
+  readonly property string polyBinary: configuredPolyBinary !== "" ? expandPath(configuredPolyBinary) : detectedPolyBinary
+  readonly property string activeBinary:
+    root.backend === "ollama" ? root.ollamaBinary
+    : root.backend === "systemone" ? root.activeSystemoneBinary
+    : root.backend === "rustingstrata" ? root.strataBinary
+    : root.backend === "polystrata" ? root.polyBinary
+    : root.launchLlamaBinary
   // The model the current backend would launch. System One keeps its own
   // selection because the chat model list can point at a different file.
   // The model the active backend would launch.
@@ -460,7 +479,11 @@ Panel {
   readonly property var cacheQuantTypes: ["f16", "f32", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"]
   // Only understood by the alternate binary; offered only when one is set.
   readonly property var altCacheQuantTypes: ["vbr", "turbo8", "turbo4", "turbo3", "turbo2", "turbo3_tcq", "turbo2_tcq", "turbo1_tcq"]
-  readonly property var availableCacheTypes: root.backend === "llamacpp" && root.llamaBuilds.length > 0 &&
+  // Each strata engine has its own fixed set, which has nothing to do with the
+  // llama.cpp build list below.
+  readonly property var availableCacheTypes: Backends.cacheTypesFor(root.backend)
+    ? Backends.cacheTypesFor(root.backend)
+    : root.backend === "llamacpp" && root.llamaBuilds.length > 0 &&
       Backends.buildCacheTypes(root.llamaBuilds, root.llamaBuild).length > 0
     ? Backends.buildCacheTypes(root.llamaBuilds, root.llamaBuild)
     : root.altBinary !== ""
@@ -472,6 +495,11 @@ Panel {
   property string cacheRam: ""
   property string temperature: ""
   property string systemoneCtx: "0"
+  // Host RAM in MB for the experts that do not fit in VRAM. RustingStrata
+  // takes it as --max-ram (its own cap, so it places fewer experts in RAM
+  // rather than being killed by the cap around the unit); PolyStrata as
+  // --ram-experts-mib. Blank leaves each engine's own default.
+  property string expertRam: ""
 
   property bool cpuMoe: false
   property string nCpuMoe: ""
@@ -647,7 +675,7 @@ Panel {
     specType: "speculative decoding", noRepack: "no-repack", keepAlive: "keep-alive",
     parallel: "slots", reasoningPreserve: "reasoning trace", extraArgs: "pasted args",
     mmprojMode: "vision projector", mmprojPath: "vision projector",
-    mmprojOffload: "vision projector"
+    mmprojOffload: "vision projector", expertRam: "expert RAM"
   })
 
   // ---- A pasted command line becomes rows ----
@@ -777,7 +805,10 @@ Panel {
     { id: "extraArgs", label: "Paste args",      feature: "extraArgs", props: ["extraArgs"], optional: true },
     { id: "envVars",   label: "Environment",     feature: "envVars",   props: ["extraEnv"],  optional: true },
     // System One specific rows — visible only when the backend is systemone
-    { id: "systemoneCtx",   label: "System One context", feature: "systemoneCtx", props: ["systemoneCtx"], optional: true }
+    { id: "systemoneCtx",   label: "System One context", feature: "systemoneCtx", props: ["systemoneCtx"], optional: true },
+    // RustingStrata and PolyStrata: the expert memory budget. On a machine
+    // whose RAM is smaller than the model, this is the setting.
+    { id: "expertRam", label: "Expert RAM (MB)", feature: "expertRam", props: ["expertRam"], optional: true }
   ]
 
   // The value each built-in property carries when nothing has set it. Also
@@ -798,7 +829,8 @@ Panel {
     mmprojMode: "auto", mmprojPath: "", mmprojOffload: "off",
     extraEnv: "",
     modelAlias: "",
-    systemoneCtx: "0"
+    systemoneCtx: "0",
+    expertRam: ""
   })
 
 
@@ -1048,6 +1080,15 @@ Panel {
   function refreshCatalogue() {
     var binary = root.activeBinary
     if (binary === "") { root.paramCatalogue = []; return }
+    // Params.parse only knows llama-server's --help and ollama's environment
+    // list. Running these engines' help through it would invent rows, and an
+    // invented row that takes a built-in control over is a flag the engine
+    // never sees. The "Paste args" row passes anything verbatim instead.
+    if (root.backend === "rustingstrata" || root.backend === "polystrata") {
+      root.paramCatalogue = []
+      root.catalogueLoading = false
+      return
+    }
     root.catalogueLoading = true
     // ollama documents its tunables as environment variables under
     // `serve --help`; llama-server lists flags under a bare --help.
@@ -1450,7 +1491,9 @@ Panel {
     // No longer a backend to switch to: the decision model is a companion
     // that runs alongside whichever chat backend is selected, so offering it
     // here would mean stopping the chat server to gain it.
-    systemone: false
+    systemone: false,
+    rustingstrata: root.strataBinary !== "",
+    polystrata: root.polyBinary !== ""
   }, root.capabilitiesProbed)
 
   // A saved backend that is not installed here (settings copied from another
@@ -1643,6 +1686,14 @@ Panel {
     root.settingsLoaded && root.capabilitiesProbed &&
     (root.backend === "ollama"
       ? !root.catalogueLoading && root.runningConfigHash !== "" && root.ollamaConfigHash() !== root.runningConfigHash
+      : root.backend === "polystrata"
+      // Its tuning lives in the run config, not in argv, so the launch line
+      // is the same whatever changed. An adopted server's config is unknown
+      // (hash ""), which must not read as changed.
+      ? root.runningConfigHash !== "" && root.polyConfigHash() !== root.runningConfigHash
+      : root.backend === "rustingstrata"
+      ? root.runningArgs.length > 1 && root.hardware !== null &&
+        JSON.stringify(root.currentLaunchArgs().slice(1)) !== JSON.stringify(root.runningArgs.slice(1))
       : (root.backend === "llamacpp" || root.backend === "systemone") &&
         root.runningArgs.length > 1 && root.buildsProbed && root.hardware !== null &&
         !root.catalogueLoading &&
@@ -1668,6 +1719,53 @@ Panel {
     return out
   }
 
+  // ---- RustingStrata / PolyStrata ----
+  //
+  // The tuning both engines read, in one function: currentLaunchArgs compares
+  // it against /proc and buildBackendScript launches it. Two copies of the
+  // same object is how the System One pair came to be able to drift.
+  function strataTuningCfg(model) {
+    return {
+      contextSize: root.contextSize,
+      threads: root.threads,
+      cacheTypeK: root.cacheTypeK,
+      cacheTypeV: root.cacheTypeV,
+      cacheRam: root.cacheRam,
+      temperature: root.temperature,
+      parallel: root.parallel,
+      expertRam: root.expertRam,
+      alias: String(root.modelAlias).trim() || ModelsIni.deriveDefaultAlias(model),
+      mmprojMode: root.mmprojMode,
+      mmproj: expandPath(root.resolvedMmproj),
+      // RustingStrata has no -ngl: --gpu is the whole decision, and it puts
+      // the experts that do not fit in VRAM on the CPU by itself. Without a
+      // GPU the flag would ask for a device that is not there.
+      gpu: Hardware.hasGpu(root.hardware),
+      extraPieces: root.extraArgTokens(),
+      propOverridden: root.propOverridden
+    }
+  }
+
+  function rustingStrataArgs(model, port) {
+    return Backends.rustingStrataLaunchArgs(root.strataBinary, model, root.host, port,
+                                            root.strataTuningCfg(model))
+  }
+
+  // The run config PolyStrata's front reads. Its tuning is in this file rather
+  // than in argv, which is why the restart check fingerprints it (polyConfigHash)
+  // instead of comparing the launch line as the other backends do.
+  function polyStrataConfig(model, port) {
+    var cfg = root.strataTuningCfg(model)
+    cfg.script = root.polyBinary
+    cfg.model = model
+    cfg.port = port
+    return Backends.polyStrataRunConfig(cfg)
+  }
+
+  function polyConfigHash() {
+    return JSON.stringify(root.polyStrataConfig(root.launchModel, root.port))
+  }
+
   // What the page would launch now. The running argv is compared with this;
   // both llama.cpp and System One use the same /proc reader.
   function currentLaunchArgs() {
@@ -1689,6 +1787,10 @@ Panel {
           extraPieces: root.extraArgTokens(),
           propOverridden: root.propOverridden
         })
+    if (root.backend === "rustingstrata")
+      return root.rustingStrataArgs(root.launchModel, root.port)
+    if (root.backend === "polystrata")
+      return Backends.polyStrataLaunchArgs(root.polyBinary, root.host, root.port, root.polyConfigPath)
     if (root.backend === "llamacpp" && root.routerMode)
       return ModelsIni.routerLaunchArgs(root.launchLlamaBinary, root.host, root.port, root.routerPresetPath, { extraPieces: root.extraArgTokens() })
     return root.buildLlamaArgs()
@@ -2502,6 +2604,9 @@ Panel {
   readonly property string modelsIniPath: settingsDir + "models.ini"
   // Router preset written at launch, in llama.cpp's INI format.
   readonly property string routerPresetPath: settingsDir + "router.ini"
+  // PolyStrata's run config, written at launch for the same reason: it has to
+  // match the tuning the page holds now, not what its setup wrote once.
+  readonly property string polyConfigPath: settingsDir + "polystrata.json"
   property bool settingsLoaded: false
 
   readonly property string slotSaveDir: settingsDir + "slots/"
@@ -2721,6 +2826,7 @@ Panel {
       if (typeof parsed.startOnLogin === "boolean") root.startOnLogin = parsed.startOnLogin
       if (typeof parsed.autoStartSession === "string") root.autoStartSession = parsed.autoStartSession
       if (typeof parsed.systemoneCtx === "string") root.systemoneCtx = parsed.systemoneCtx
+      if (typeof parsed.expertRam === "string") root.expertRam = parsed.expertRam
 
       // ids this build knows: a row renamed or dropped between versions would
       // otherwise stay hidden with nothing able to bring it back.
@@ -2924,7 +3030,7 @@ Panel {
       kvPersistence: root.kvPersistence,
       startOnLogin: root.startOnLogin,
       autoStartSession: root.autoStartSession,
-      systemoneCtx: root.systemoneCtx,
+      systemoneCtx: root.systemoneCtx, expertRam: root.expertRam,
       hiddenBuiltins: root.hiddenBuiltins, shownOptionals: root.shownOptionals,
       customParams: root.customParams,
 
@@ -3463,7 +3569,7 @@ Panel {
     // so those commands are the obvious next step when they are needed.
     function diagnose(): string {
       return JSON.stringify({
-        plugin: { id: root.moduleName, version: "3.10.0" },
+        plugin: { id: root.moduleName, version: "3.11.0" },
         at: new Date().toISOString(),
         // Whether the probes that gate a launch have finished. A "nothing
         // happens when I press Start" question is usually one of these.
@@ -3591,6 +3697,14 @@ Panel {
       "for b in " + Backends.ollamaBinaryCandidates(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
       "  [ -x \"$b\" ] && { echo \"ollama=$b\"; break; }; done; " +
       "command -v ollama >/dev/null 2>&1 && echo \"ollamapath=$(command -v ollama)\"; " +
+      "for b in " + Backends.rustingStrataBinaryCandidates(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
+      "  [ -x \"$b\" ] && { echo \"rust=$b\"; break; }; done; " +
+      "command -v rustingstrata >/dev/null 2>&1 && echo \"rustpath=$(command -v rustingstrata)\"; " +
+      // PolyStrata's front is a Python file, not an executable, and it is
+      // useless without the venv beside it -- so both are required before the
+      // backend is offered at all.
+      "for b in " + Backends.polyStrataBinaryCandidates(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
+      "  [ -f \"$b\" ] && [ -x \"$(dirname \"$b\")/.venv/bin/python\" ] && { echo \"poly=$b\"; break; }; done; " +
       "for d in " + Backends.ggufSearchDirs(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
       "  [ -d \"$d\" ] && echo \"dir=$d\"; done"]
     stdout: StdioCollector {
@@ -3610,6 +3724,9 @@ Panel {
           else if (key === "llamapath" && root.detectedLlamaBinary === "") root.detectedLlamaBinary = value
           else if (key === "ollama" && root.detectedOllamaBinary === "") root.detectedOllamaBinary = value
           else if (key === "ollamapath" && root.detectedOllamaBinary === "") root.detectedOllamaBinary = value
+          else if (key === "rust" && root.detectedStrataBinary === "") root.detectedStrataBinary = value
+          else if (key === "rustpath" && root.detectedStrataBinary === "") root.detectedStrataBinary = value
+          else if (key === "poly" && root.detectedPolyBinary === "") root.detectedPolyBinary = value
           else if (key === "dir") dirs.push(value)
         }
         // No systemd, or a manager too old to report it: fall back to the
@@ -4636,6 +4753,49 @@ Panel {
         "printf '%s' " + root.shellQuote(iniText) + " > " + root.shellQuote(root.routerPresetPath) + "; " +
         cudaEnv + (userEnv !== "" ? userEnv + " " : "") +
         "exec -a " + root.procMarker + " " + rArgs.map(root.shellQuote).join(" ")
+    } else if (root.backend === "rustingstrata") {
+      // No slot directory and no CUDA workaround variables: this engine has
+      // neither llama.cpp's prompt-cache endpoints nor its ggml backend.
+      var rsArgs = root.rustingStrataArgs(root.launchModel, root.port)
+      var rsEnv = root.envScriptPrefix()
+      script = (rsEnv !== "" ? rsEnv + " " : "") +
+        "exec -a " + root.procMarker + " " + rsArgs.map(root.shellQuote).join(" ")
+    } else if (root.backend === "polystrata") {
+      // Three steps, because this engine needs more than a command line: the
+      // run config naming the engine and its flags, a tokenizer pack beside
+      // the model's GGUF, and only then the front that serves the API.
+      //
+      // The pack is built once per alias and reused -- including one the
+      // project's own setup already made, which is why the alias is what names
+      // it. Generating it takes a pass over the GGUF, so it is skipped when it
+      // is already there.
+      var polyCfg = root.polyStrataConfig(root.launchModel, root.port)
+      var polyArgs = Backends.polyStrataLaunchArgs(root.polyBinary, root.host, root.port,
+                                                   root.polyConfigPath)
+      var tokArgs = Backends.polyStrataTokenizerArgs(
+        root.polyBinary, root.launchModel,
+        String(root.modelAlias).trim() || ModelsIni.deriveDefaultAlias(root.launchModel))
+      var polyEnv = root.envScriptPrefix()
+      script =
+        "mkdir -p -m 700 " + root.shellQuote(root.settingsDir) + "; " +
+        // printf '%s', not printf '<text>': a model path with a % in it would
+        // otherwise lose characters to a conversion specifier. Same reasoning
+        // as the router preset above.
+        "printf '%s' " + root.shellQuote(JSON.stringify(polyCfg, null, 1)) +
+        " > " + root.shellQuote(root.polyConfigPath) + "; " +
+        "[ -d " + root.shellQuote(polyCfg.tokenizer) + " ] || " +
+        tokArgs.map(root.shellQuote).join(" ") + " || exit 1; " +
+        (polyEnv !== "" ? polyEnv + " " : "") +
+        // Plain exec, not `exec -a <marker>` as every other backend uses:
+        // renaming argv[0] leaves Python with an empty sys.executable, so the
+        // front cannot find the venv it is running in and exits with "the
+        // interpreter is missing packages the API server needs" -- naming
+        // packages that are installed.
+        // shortcut: no process marker, so the no-systemd fallback (pgrep/pkill
+        // by marker) cannot see this server; with systemd-run, which is the
+        // normal case, every path goes through the unit instead. Upgrade when
+        // a marker can be set without taking argv[0].
+        "exec " + polyArgs.map(root.shellQuote).join(" ")
     } else if (root.backend === "systemone") {
       var soArgs = Backends.systemoneLaunchArgs(
         root.activeSystemoneBinary,
@@ -4701,12 +4861,14 @@ Panel {
     // not read as this one looping.
     restartBaselineProc.running = false
     restartBaselineProc.running = true
-    serverProc.command = Backends.detachedCommand(root.hasSystemdRun, root.unitName, script)
+    serverProc.command = Backends.detachedCommand(root.hasSystemdRun, root.unitName, script,
+                                                  Backends.memoryProperties(root.memoryLimitGb))
     root.ownsUnit = root.hasSystemdRun
     // The router loads whatever a request asks for, so nothing is loaded yet.
     root.runningModel = root.routerMode ? "" : root.launchModel
     root.routerLoadedSeen = ""
-    root.runningConfigHash = root.backend === "ollama" ? root.ollamaConfigHash() : ""
+    root.runningConfigHash = root.backend === "ollama" ? root.ollamaConfigHash()
+      : root.backend === "polystrata" ? root.polyConfigHash() : ""
     root.adopted = false
     root.starting = true
     root.expectedStop = false
@@ -10748,6 +10910,98 @@ Panel {
                 text: root.icons.warning + " not in this build"
                 font.pixelSize: root.fontSizeSmall
                 color: Commons.Color.urgent
+              }
+
+              // ---- Expert RAM (RustingStrata / PolyStrata) ----
+              Rectangle {
+                id: expertRamRow
+                Layout.fillWidth: true
+                implicitHeight: root.rowHeight
+                radius: root.radiusControl
+                visible: root.builtinOnPage("expertRam")
+                property bool editing: false
+                color: expertRamHoverArea.containsMouse
+                  ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
+                  : "transparent"
+
+                RowLayout {
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(4)
+                  anchors.rightMargin: Style.space(4)
+                  spacing: Style.space(4)
+                  visible: !expertRamRow.editing
+
+                  PanelText {
+                    text: "Expert RAM (MB)"
+                    opacity: 0.85
+                  }
+                  PanelText {
+                    Layout.fillWidth: true
+                    text: root.leaderDots
+                    opacity: 0.15
+                    elide: Text.ElideRight
+                  }
+                  PanelText {
+                    text: root.expertRam !== "" ? root.expertRam : "engine default"
+                    opacity: 0.85
+                  }
+                  PanelText {
+                    text: root.icons.remove
+                    Layout.leftMargin: Style.space(8)
+                    color: expertRamHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
+                    opacity: expertRamHoverArea.containsMouse ? 0.8 : 0.3
+                    font.pixelSize: root.iconSize
+                    MouseArea {
+                      anchors.fill: parent
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.removeBuiltin("expertRam")
+                    }
+                  }
+                }
+
+                RowLayout {
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(4)
+                  anchors.rightMargin: Style.space(4)
+                  spacing: Style.space(4)
+                  visible: expertRamRow.editing
+
+                  PanelText {
+                    text: "Expert RAM (MB)"
+                    opacity: 0.85
+                  }
+                  NumField {
+                    id: expertRamEdit
+                    Layout.fillWidth: true
+                    text: root.expertRam
+                    validator: IntValidator { bottom: 0; top: 1048576 }
+                    onEditingFinished: {
+                      root.expertRam = text
+                      expertRamRow.editing = false
+                    }
+                    Keys.onEscapePressed: expertRamRow.editing = false
+                  }
+                }
+
+                MouseArea {
+                  id: expertRamHoverArea
+                  z: -1
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  visible: !expertRamRow.editing
+                  onClicked: {
+                    expertRamRow.editing = true
+                    expertRamEdit.text = root.expertRam
+                    expertRamEdit.forceActiveFocus()
+                  }
+                }
+                PanelToolTip {
+                  visible: expertRamHoverArea.containsMouse
+                  text: root.backend === "polystrata"
+                    ? "RAM held for the experts outside VRAM (--ram-experts-mib), in MB. Blank: the engine decides."
+                    : "Host RAM cap for the engine (--max-ram), in MB. It then places fewer experts in RAM instead of being killed. Blank: the engine decides."
+                }
               }
             }
 

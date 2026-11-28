@@ -15,10 +15,13 @@ test("installedBackends offers only backends with a binary", () => {
   const ids = (list) => list.map((b) => b.id)
   assert.deepStrictEqual(ids(Backends.installedBackends({ llamacpp: true, ollama: false }, true)), ["llamacpp"])
   assert.deepStrictEqual(ids(Backends.installedBackends({ llamacpp: false, ollama: true }, true)), ["ollama"])
+  assert.deepStrictEqual(
+    ids(Backends.installedBackends({ llamacpp: false, rustingstrata: true, polystrata: true }, true)),
+    ["rustingstrata", "polystrata"])
   // Not probed yet: nothing is known, so nothing is hidden.
-  assert.deepStrictEqual(ids(Backends.installedBackends({}, false)), ["llamacpp", "ollama", "systemone"])
+  assert.deepStrictEqual(ids(Backends.installedBackends({}, false)), Backends.ids())
   // Nothing installed: keep all, so the binary settings still make sense.
-  assert.deepStrictEqual(ids(Backends.installedBackends({}, true)), ["llamacpp", "ollama", "systemone"])
+  assert.deepStrictEqual(ids(Backends.installedBackends({}, true)), Backends.ids())
 })
 
 test("statusLabel names the restart wait", () => {

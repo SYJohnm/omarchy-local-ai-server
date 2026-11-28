@@ -1,0 +1,214 @@
+// RustingStrata and PolyStrata: the launch lines and the run config.
+//
+// Both engines are launched from data this module builds and nothing else, so
+// a wrong flag name here is a server that refuses to start with no sign of why
+// on the page. That is what these cover: the shape of the argv, the values
+// each engine actually accepts, and the file PolyStrata reads instead of argv.
+import { test } from "node:test"
+import assert from "node:assert"
+import Backends from "../Backends.js"
+
+const RS = "/home/u/Assistant/engines/RustingStrata/target/release/rustingstrata"
+const SCRIPT = "/home/u/Assistant/engines/PolyStrata/terminal/strata.py"
+const MODEL = "/models/Qwen3.6-35B-A3B-Q4_K_M.gguf"
+
+function argOf(args, flag) {
+  const i = args.indexOf(flag)
+  return i === -1 ? null : args[i + 1]
+}
+
+test("both engines are offered as backends of their own", () => {
+  assert.equal(Backends.get("rustingstrata").label, "RustingStrata")
+  assert.equal(Backends.get("polystrata").label, "PolyStrata")
+  // A health check reading llama.cpp's own field, which is what the adoption
+  // probe needs to tell either from anything else listening on the port.
+  assert.equal(Backends.get("rustingstrata").healthKey, "status")
+  assert.ok(Backends.isOwnServerReply("rustingstrata",
+    '{"slots":1,"status":"ok","waiting":0}\n200'))
+  assert.ok(!Backends.isOwnServerReply("rustingstrata", "<html>hello</html>\n200"))
+  // Neither places layers by hand, so neither offers the control.
+  assert.ok(!Backends.supports("rustingstrata", "ngl"))
+  assert.ok(!Backends.supports("polystrata", "cpuMoe"))
+  // Nor the prompt cache: the plugin's save/restore enumerates slots through
+  // GET /slots, which RustingStrata does not have.
+  assert.ok(!Backends.supports("rustingstrata", "slotKv"))
+})
+
+test("RustingStrata: one --addr, and --gpu only when there is a GPU", () => {
+  const args = Backends.rustingStrataLaunchArgs(RS, MODEL, "127.0.0.1", 8080, { gpu: true })
+  assert.deepEqual(args.slice(0, 2), [RS, "serve"])
+  assert.equal(argOf(args, "--model"), MODEL)
+  assert.equal(argOf(args, "--addr"), "127.0.0.1:8080")
+  // Not --host/--port: passing llama.cpp's pair would be rejected outright.
+  assert.ok(!args.includes("--host"))
+  assert.ok(!args.includes("--port"))
+  assert.ok(args.includes("--gpu"))
+
+  const cpu = Backends.rustingStrataLaunchArgs(RS, MODEL, "127.0.0.1", 8080, { gpu: false })
+  assert.ok(!cpu.includes("--gpu"))
+})
+
+test("RustingStrata: the tuning the page holds reaches its own flags", () => {
+  const args = Backends.rustingStrataLaunchArgs(RS, MODEL, "127.0.0.1", 8080, {
+    gpu: true,
+    contextSize: "32768",
+    threads: "12",
+    cacheTypeK: "q8",
+    cacheTypeV: "q4",
+    cacheRam: "0",
+    expertRam: "9000",
+    temperature: "0.7",
+    parallel: "2",
+    alias: "qwen36-35b",
+    extraPieces: ["--think", "false"]
+  })
+  assert.equal(argOf(args, "--ctx"), "32768")
+  assert.equal(argOf(args, "--threads"), "12")
+  assert.equal(argOf(args, "--k"), "q8")
+  assert.equal(argOf(args, "--v"), "q4")
+  // 0 means "keep no prompt cache", a real choice on a 16 GB machine, so it
+  // has to survive the "blank means default" filter.
+  assert.equal(argOf(args, "--cache-ram"), "0")
+  assert.equal(argOf(args, "--max-ram"), "9000")
+  assert.equal(argOf(args, "--temp"), "0.7")
+  assert.equal(argOf(args, "--parallel"), "2")
+  assert.equal(argOf(args, "--alias"), "qwen36-35b")
+  // Pasted arguments keep the last word, so they go on the end.
+  assert.deepEqual(args.slice(-2), ["--think", "false"])
+})
+
+test("RustingStrata: blank and zero tuning leaves the engine's defaults", () => {
+  const args = Backends.rustingStrataLaunchArgs(RS, MODEL, "127.0.0.1", 8080, {
+    gpu: true, contextSize: "0", threads: "0", expertRam: "",
+    temperature: "", parallel: "", alias: ""
+  })
+  for (const flag of ["--ctx", "--threads", "--max-ram", "--temp", "--parallel", "--alias"])
+    assert.ok(!args.includes(flag), flag + " should be left out")
+})
+
+test("RustingStrata: a KV type it does not know is dropped, not passed", () => {
+  // The shared control also offers llama.cpp's set and a fork's turbo tiers.
+  // Passing q4_1 would make the engine exit instead of starting.
+  const args = Backends.rustingStrataLaunchArgs(RS, MODEL, "127.0.0.1", 8080, {
+    cacheTypeK: "q4_1", cacheTypeV: "iq4_nl"
+  })
+  assert.ok(!args.includes("--k"))
+  assert.ok(!args.includes("--v"))
+  assert.deepEqual(Backends.cacheTypesFor("rustingstrata"),
+    ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])
+  assert.deepEqual(Backends.cacheTypesFor("polystrata"), ["fp16", "q8_0", "q4_0"])
+  // llama.cpp keeps the list it reads off its own build.
+  assert.equal(Backends.cacheTypesFor("llamacpp"), null)
+})
+
+test("RustingStrata: the projector row decides, and 'off' is a value", () => {
+  const off = Backends.rustingStrataLaunchArgs(RS, MODEL, "h", 1, {
+    mmprojMode: "off", mmproj: "/models/mmproj.gguf"
+  })
+  assert.equal(argOf(off, "--mmproj"), "none")
+
+  const auto = Backends.rustingStrataLaunchArgs(RS, MODEL, "h", 1, {
+    mmprojMode: "auto", mmproj: "/models/mmproj.gguf"
+  })
+  assert.equal(argOf(auto, "--mmproj"), "/models/mmproj.gguf")
+
+  const none = Backends.rustingStrataLaunchArgs(RS, MODEL, "h", 1, { mmprojMode: "auto", mmproj: "" })
+  assert.ok(!none.includes("--mmproj"))
+})
+
+test("RustingStrata: an added parameter takes its flag over", () => {
+  const args = Backends.rustingStrataLaunchArgs(RS, MODEL, "h", 1, {
+    contextSize: "32768",
+    threads: "8",
+    propOverridden: prop => prop === "contextSize"
+  })
+  // Both would otherwise be on the line, and the engine would see --ctx twice.
+  assert.ok(!args.includes("--ctx"))
+  assert.equal(argOf(args, "--threads"), "8")
+})
+
+test("PolyStrata: the checkout is located from the front's path", () => {
+  const paths = Backends.polyStrataPaths(SCRIPT)
+  assert.equal(paths.python, "/home/u/Assistant/engines/PolyStrata/terminal/.venv/bin/python")
+  assert.equal(paths.engine, "/home/u/Assistant/engines/PolyStrata/engine/build-poly/strata-poly")
+  assert.equal(paths.tokenizerTool, "/home/u/Assistant/engines/PolyStrata/terminal/tools/strata_tokenizer.py")
+  assert.equal(paths.packs, "/home/u/Assistant/engines/PolyStrata/terminal/packs")
+})
+
+test("PolyStrata: the run config carries the engine, the model and the tuning", () => {
+  const cfg = Backends.polyStrataRunConfig({
+    script: SCRIPT, model: MODEL, alias: "qwen36-hauhau", port: 8090,
+    contextSize: "32768", threads: "12", cacheTypeK: "q8_0", expertRam: "9000",
+    extraPieces: ["--lock-experts"]
+  })
+  assert.equal(cfg.exe, "/home/u/Assistant/engines/PolyStrata/engine/build-poly/strata-poly")
+  // Absolute, every one of them: the relative paths the project's own configs
+  // use resolve against the working directory, and the server does not run
+  // from the checkout.
+  assert.equal(cfg.cwd, "/home/u/Assistant/engines/PolyStrata/terminal")
+  assert.equal(cfg.tokenizer,
+    "/home/u/Assistant/engines/PolyStrata/terminal/packs/qwen36-hauhau/tokenizer")
+  assert.equal(cfg.model_name, "qwen36-hauhau")
+  assert.equal(cfg.port, 8090)
+  assert.deepEqual(cfg.args, [
+    "--model", MODEL,
+    "--max-context", "32768",
+    "--threads", "12",
+    "--kv", "q8_0",
+    "--ram-experts-mib", "9000",
+    "--lock-experts"
+  ])
+})
+
+test("PolyStrata: a KV type from another engine is dropped", () => {
+  // "f16" is the shared control's default and the plugin's; strata-poly spells
+  // it fp16 and refuses f16.
+  const cfg = Backends.polyStrataRunConfig({ script: SCRIPT, model: MODEL, cacheTypeK: "f16" })
+  assert.ok(!cfg.args.includes("--kv"))
+  assert.equal(cfg.model_name, "model")
+})
+
+test("PolyStrata: the front is launched on the panel's endpoint", () => {
+  const args = Backends.polyStrataLaunchArgs(SCRIPT, "127.0.0.1", 8090, "/state/polystrata.json")
+  assert.deepEqual(args, [
+    "/home/u/Assistant/engines/PolyStrata/terminal/.venv/bin/python",
+    SCRIPT, "serve",
+    "--profile", "/state/polystrata.json",
+    "--host", "127.0.0.1",
+    "--port", "8090"
+  ])
+})
+
+test("PolyStrata: the tokenizer pack is named by the alias", () => {
+  // Which is what lets a pack the project's own setup already built be reused
+  // rather than regenerated from the GGUF.
+  assert.deepEqual(Backends.polyStrataTokenizerArgs(SCRIPT, MODEL, "qwen36-hauhau"), [
+    "/home/u/Assistant/engines/PolyStrata/terminal/.venv/bin/python",
+    "/home/u/Assistant/engines/PolyStrata/terminal/tools/strata_tokenizer.py",
+    "--gguf", MODEL,
+    "--out", "/home/u/Assistant/engines/PolyStrata/terminal/packs/qwen36-hauhau"
+  ])
+})
+
+test("a memory cap reaches the transient unit", () => {
+  assert.deepEqual(Backends.memoryProperties(12), ["MemoryHigh=10.8G", "MemoryMax=12G"])
+  // Blank, zero and nonsense leave the unit uncapped, which is what it was
+  // before the setting existed.
+  for (const value of ["", 0, -1, "abc", undefined])
+    assert.deepEqual(Backends.memoryProperties(value), [])
+
+  const command = Backends.detachedCommand(true, "unit", "run me", Backends.memoryProperties(12))
+  assert.ok(command.includes("--property=MemoryMax=12G"))
+  assert.ok(command.includes("--property=MemoryHigh=10.8G"))
+  // The properties go before the command, or systemd-run reads them as its
+  // arguments.
+  assert.ok(command.indexOf("--property=MemoryMax=12G") < command.indexOf("bash"))
+  assert.deepEqual(command.slice(-3), ["bash", "-lc", "umask 077; run me"])
+
+  // Callers that pass nothing get exactly what they got before.
+  assert.deepEqual(Backends.detachedCommand(true, "unit", "run me"),
+                   Backends.detachedCommand(true, "unit", "run me", []))
+  // No unit, no properties: the setsid fallback cannot carry them.
+  assert.deepEqual(Backends.detachedCommand(false, "unit", "run me", ["MemoryMax=1G"]),
+                   ["setsid", "bash", "-lc", "umask 077; run me"])
+})

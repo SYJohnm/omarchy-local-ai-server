@@ -54,6 +54,31 @@ function ollamaBinaryCandidates(home) {
   ]
 }
 
+// RustingStrata ships as one Rust binary, built from source: there is no
+// package for it, so the checkout's own target/release comes first.
+function rustingStrataBinaryCandidates(home) {
+  var h = String(home || "")
+  return [
+    h + "/Assistant/engines/RustingStrata/target/release/rustingstrata",
+    h + "/.local/bin/rustingstrata",
+    "/usr/bin/rustingstrata",
+    "/usr/local/bin/rustingstrata"
+  ]
+}
+
+// PolyStrata's "binary" is its Python front, strata.py: it serves the OpenAI
+// API and starts the strata-poly engine itself. Everything else it needs --
+// the venv, the engine, the tokenizer tool, the packs -- sits at a fixed place
+// relative to that file, so one configured path locates the whole checkout.
+function polyStrataBinaryCandidates(home) {
+  var h = String(home || "")
+  return [
+    h + "/Assistant/engines/PolyStrata/terminal/strata.py",
+    h + "/PolyStrata/terminal/strata.py",
+    h + "/.local/share/PolyStrata/terminal/strata.py"
+  ]
+}
+
 // Places ollama keeps its model store, in priority order.
 //
 // Resolved from this static list rather than only from the running service's
@@ -186,7 +211,68 @@ var SYSTEMONE = {
   systemUnit: undefined
 }
 
-var BACKENDS = [LLAMA_CPP, OLLAMA, SYSTEMONE]
+// ---- RustingStrata and PolyStrata ----
+//
+// Neither is a llama.cpp fork from here: the flags differ, so they are
+// backends of their own rather than entries in the build list. Both place a
+// MoE model's experts across VRAM and RAM themselves, which is why neither
+// has -ngl or --n-cpu-moe and why they run a 35B-A3B model on an 8 GB card.
+
+// What RustingStrata accepts for --k and --v. llama.cpp's wider set (and a
+// fork's turbo tiers) would be refused on the command line, so a type it does
+// not know is dropped the way ollamaLaunch drops one.
+var RUSTINGSTRATA_KV_TYPES = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"]
+// strata-poly's --kv, which sets both halves at once.
+var POLYSTRATA_KV_TYPES = ["fp16", "q8_0", "q4_0"]
+
+var RUSTINGSTRATA = {
+  id: "rustingstrata",
+  label: "RustingStrata",
+  // Its own default, and the port the voice assistant looks at first.
+  defaultPort: 8080,
+  healthPath: "/health",
+  // {"status":"ok","slots":1,"waiting":0} -- llama.cpp's field, so the
+  // adoption probe tells it from anything else listening on the port.
+  healthKey: "status",
+  // Neither metrics source the panel knows is there: no GET /slots, and it
+  // logs no per-request timing lines. Its /metrics is Prometheus counters,
+  // which is a third reader; until that exists the bar shows state, not rate.
+  metricsMode: "none",
+  modelKind: "file",
+  // No ngl, cpuMoe or loadMode: it decides placement itself. No slotKv: the
+  // save/restore endpoints are there, but slot_kv.py enumerates them through
+  // GET /slots, which is not.
+  features: ["ctxSize", "threads", "cacheType", "parallel", "vision",
+             "expertRam", "extraArgs", "envVars"],
+  binaryCandidates: rustingStrataBinaryCandidates
+}
+
+var POLYSTRATA = {
+  id: "polystrata",
+  label: "PolyStrata",
+  // The port its own run configs use.
+  defaultPort: 8090,
+  healthPath: "/health",
+  // {"status":"ok","model":...,"loaded":...}: llama.cpp's field again.
+  healthKey: "status",
+  // Its /slots carries is_processing, which is what the poll reads for
+  // busy/idle. There is no next_token, so no decode rate comes out of it.
+  metricsMode: "slots",
+  modelKind: "file",
+  features: ["ctxSize", "threads", "cacheType", "parallel",
+             "expertRam", "extraArgs", "envVars"],
+  binaryCandidates: polyStrataBinaryCandidates
+}
+
+var BACKENDS = [LLAMA_CPP, OLLAMA, SYSTEMONE, RUSTINGSTRATA, POLYSTRATA]
+
+// The KV cache types a backend accepts, or null when the shared list (which
+// comes from the chosen llama.cpp build) applies.
+function cacheTypesFor(backendId) {
+  if (backendId === "rustingstrata") return RUSTINGSTRATA_KV_TYPES.slice()
+  if (backendId === "polystrata") return POLYSTRATA_KV_TYPES.slice()
+  return null
+}
 
 function get(id) {
   var wanted = String(id || "")
@@ -326,7 +412,26 @@ function portSettleScript(port) {
          "' 2>/dev/null | grep -q . || break; sleep 1; done; "
 }
 
-function detachedCommand(hasSystemdRun, unitName, script) {
+// Systemd properties capping the unit's memory, from a limit in GB.
+//
+// A model bigger than the machine's RAM does not fail: it swaps until the
+// desktop stops answering, and one 21 GB model on a 16 GB laptop froze it
+// outright. Under MemoryMax the unit is killed instead, which is recoverable.
+// MemoryHigh throttles and reclaims first, so an engine that can page out has
+// the chance to before anything is killed.
+//
+// Returns [] for a blank or zero limit, which leaves the unit uncapped.
+function memoryProperties(limitGb) {
+  var gb = Number(limitGb)
+  if (!isFinite(gb) || gb <= 0) return []
+  var high = Math.max(1, Math.round(gb * 9) / 10)
+  return ["MemoryHigh=" + high + "G", "MemoryMax=" + gb + "G"]
+}
+
+// `properties` are extra systemd settings for the unit, such as a memory cap.
+// They apply only under systemd-run: the setsid fallback has no unit to carry
+// them, so a machine without systemd is uncapped and the caller cannot fix it.
+function detachedCommand(hasSystemdRun, unitName, script, properties) {
   // Prompt-cache slot files hold the prompt's token ids. Launch under a
   // private umask so a server cannot write them group/world-readable. The
   // shell prefix covers the setsid fallback, which has no unit; the unit
@@ -335,14 +440,16 @@ function detachedCommand(hasSystemdRun, unitName, script) {
   // unit set it while the property was missing.
   var guarded = "umask 077; " + String(script || "")
   if (hasSystemdRun) {
-    return ["systemd-run", "--user",
+    var command = ["systemd-run", "--user",
             "--unit=" + unitName,
             "--collect",
             "--property=UMask=0077",
             "--property=KillMode=mixed",
             "--property=Restart=on-failure",
-            "--property=RestartSec=3s",
-            "bash", "-lc", guarded]
+            "--property=RestartSec=3s"]
+    for (var i = 0; i < (properties || []).length; i++)
+      command.push("--property=" + String(properties[i]))
+    return command.concat(["bash", "-lc", guarded])
   }
   return ["setsid", "bash", "-lc", guarded]
 }
@@ -458,6 +565,142 @@ function systemoneLaunchArgs(binary, selectedModel, host, port, slotSaveDir, cfg
   if (cfg.extraPieces) args = args.concat(cfg.extraPieces)
 
   return args
+}
+
+// ---- RustingStrata launch ----
+
+// Shared by both strata builders: a tuning field reaches a flag only while no
+// added parameter owns it, blank and zero mean "leave the engine's default",
+// and the value is cleaned before it goes anywhere near a command line.
+function strataEmitter(args, cfg) {
+  var over = typeof cfg.propOverridden === "function"
+    ? cfg.propOverridden.bind(cfg) : function() { return false }
+  return {
+    // allowZero: --cache-ram 0 and --ram-experts-mib 0 mean "keep none",
+    // which is a real choice on a 16 GB machine, not an unset field.
+    num: function(prop, flag, value, allowZero) {
+      if (over(prop)) return
+      var n = parseInt(value, 10)
+      if (isFinite(n) && (n > 0 || (allowZero && n === 0))) args.push(flag, String(n))
+    },
+    text: function(prop, flag, value) {
+      if (over(prop)) return
+      var s = String(value === undefined || value === null ? "" : value).trim()
+      if (s !== "") args.push(flag, s)
+    },
+    owned: over
+  }
+}
+
+// RustingStrata's argv: `rustingstrata serve ...`. Host and port are one
+// --addr, and --gpu is the whole GPU decision -- the caller passes it when a
+// GPU was detected, since the engine places the experts that do not fit in
+// VRAM on the CPU by itself.
+function rustingStrataLaunchArgs(binary, model, host, port, cfg) {
+  cfg = cfg || {}
+  var args = [
+    String(binary || "rustingstrata"), "serve",
+    "--model", String(model || ""),
+    "--addr", String(host || "127.0.0.1") + ":" + String(port || RUSTINGSTRATA.defaultPort)
+  ]
+  if (cfg.gpu) args.push("--gpu")
+
+  var emit = strataEmitter(args, cfg)
+  emit.num("contextSize", "--ctx", cfg.contextSize)
+  emit.num("threads", "--threads", cfg.threads)
+  if (!emit.owned("cacheTypeK") && RUSTINGSTRATA_KV_TYPES.indexOf(String(cfg.cacheTypeK)) !== -1)
+    args.push("--k", String(cfg.cacheTypeK))
+  if (!emit.owned("cacheTypeV") && RUSTINGSTRATA_KV_TYPES.indexOf(String(cfg.cacheTypeV)) !== -1)
+    args.push("--v", String(cfg.cacheTypeV))
+  emit.num("cacheRam", "--cache-ram", cfg.cacheRam, true)
+  // Its own RAM cap, which makes it place fewer experts in host memory
+  // instead of being killed by the systemd cap around it.
+  emit.num("expertRam", "--max-ram", cfg.expertRam)
+  emit.text("temperature", "--temp", cfg.temperature)
+  emit.num("parallel", "--parallel", cfg.parallel)
+  emit.text("modelAlias", "--alias", cfg.alias)
+
+  // Vision: "none" is how it is told to load no projector at all, and the
+  // path it would otherwise find by itself is what the caller resolved.
+  if (!emit.owned("mmprojMode") && !emit.owned("mmprojPath")) {
+    if (cfg.mmprojMode === "off") args.push("--mmproj", "none")
+    else if (String(cfg.mmproj || "").trim() !== "") args.push("--mmproj", String(cfg.mmproj).trim())
+  }
+
+  if (cfg.extraPieces) args = args.concat(cfg.extraPieces)
+  return args
+}
+
+// ---- PolyStrata launch ----
+
+// Where the checkout keeps the rest of itself, given the path to strata.py.
+function polyStrataPaths(script) {
+  var path = String(script || "")
+  var dir = path.replace(/\/[^/]*$/, "")
+  if (dir === path || dir === "") dir = "."
+  var root = dir.replace(/\/terminal$/, "")
+  return {
+    dir: dir,
+    script: path,
+    python: dir + "/.venv/bin/python",
+    engine: root + "/engine/build-poly/strata-poly",
+    tokenizerTool: dir + "/tools/strata_tokenizer.py",
+    packs: dir + "/packs"
+  }
+}
+
+// PolyStrata's run config: the JSON `strata.py serve --profile` reads, naming
+// the engine, the model, the engine's own flags, the tokenizer pack and the
+// model's id. The plugin writes it at launch, the way router mode writes its
+// preset, so it matches the tuning the page holds right now rather than
+// whatever setup wrote once.
+//
+// Every path in it is absolute: the relative ones the project's own configs
+// use resolve against the process's working directory, and the plugin's
+// server does not run from the checkout.
+function polyStrataRunConfig(cfg) {
+  cfg = cfg || {}
+  var paths = polyStrataPaths(cfg.script)
+  var alias = String(cfg.alias || "model")
+  var args = ["--model", String(cfg.model || "")]
+  var emit = strataEmitter(args, cfg)
+  emit.num("contextSize", "--max-context", cfg.contextSize)
+  emit.num("threads", "--threads", cfg.threads)
+  if (!emit.owned("cacheTypeK") && POLYSTRATA_KV_TYPES.indexOf(String(cfg.cacheTypeK)) !== -1)
+    args.push("--kv", String(cfg.cacheTypeK))
+  emit.num("expertRam", "--ram-experts-mib", cfg.expertRam, true)
+  // Pasted arguments are the engine's, not the front's: that is where every
+  // flag this page has no control for lives (--lock-experts, --kv-resident).
+  if (cfg.extraPieces) args = args.concat(cfg.extraPieces)
+
+  return {
+    exe: paths.engine,
+    args: args,
+    cwd: paths.dir,
+    tokenizer: paths.packs + "/" + alias + "/tokenizer",
+    model_name: alias,
+    port: parseInt(cfg.port, 10) || POLYSTRATA.defaultPort
+  }
+}
+
+// argv for the Python front. --host and --port win over the run config's own,
+// so the panel's endpoint is the one that applies.
+function polyStrataLaunchArgs(script, host, port, configPath) {
+  var paths = polyStrataPaths(script)
+  return [paths.python, paths.script, "serve",
+          "--profile", String(configPath || ""),
+          "--host", String(host || "127.0.0.1"),
+          "--port", String(port || POLYSTRATA.defaultPort)]
+}
+
+// Builds the tokenizer pack a model needs beside its GGUF. Idempotent by the
+// caller's test: the pack is generated once per alias and reused, including
+// one the project's own setup already built.
+function polyStrataTokenizerArgs(script, model, alias) {
+  var paths = polyStrataPaths(script)
+  return [paths.python, paths.tokenizerTool,
+          "--gguf", String(model || ""),
+          "--out", paths.packs + "/" + String(alias || "model")]
 }
 
 // ---- Prompt cache ----
@@ -703,6 +946,15 @@ if (typeof module !== "undefined") {
     ollamaStoreCandidates: ollamaStoreCandidates,
     ollamaLaunch: ollamaLaunch,
     systemoneLaunchArgs: systemoneLaunchArgs,
+    rustingStrataBinaryCandidates: rustingStrataBinaryCandidates,
+    polyStrataBinaryCandidates: polyStrataBinaryCandidates,
+    rustingStrataLaunchArgs: rustingStrataLaunchArgs,
+    polyStrataPaths: polyStrataPaths,
+    polyStrataRunConfig: polyStrataRunConfig,
+    polyStrataLaunchArgs: polyStrataLaunchArgs,
+    polyStrataTokenizerArgs: polyStrataTokenizerArgs,
+    cacheTypesFor: cacheTypesFor,
+    memoryProperties: memoryProperties,
     envPrefix: envPrefix,
     detachedCommand: detachedCommand,
     portSettleScript: portSettleScript,

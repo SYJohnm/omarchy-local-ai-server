@@ -1,8 +1,8 @@
 # Local AI Server
 
 An Omarchy bar widget that starts, stops and monitors a local inference server —
-**llama.cpp** (`llama-server`) or **ollama** — with live prompt and generation
-throughput in the bar. One chat backend runs at a time; picking another one
+**llama.cpp** (`llama-server`), **ollama**, **RustingStrata** or **PolyStrata** —
+with live prompt and generation throughput in the bar. One chat backend runs at a time; picking another one
 while a server is running stops it first, then starts the new one as soon as it
 has a model to launch. A **System One** decision model runs *alongside* it, on
 its own port and its own build.
@@ -93,6 +93,9 @@ Everything auto-detects; the settings exist to override.
 | `modelsDir` | auto | Probes `~/models`, `~/.cache/llama.cpp`, `~/.local/share/models`, LM Studio and jan directories. |
 | `systemoneBinary` | auto | Blank uses the preferred `llama-server`. |
 | `systemoneModelsDir` | auto | Blank reuses the main model scan; set it to keep decision models apart. |
+| `strataBinary` | auto | RustingStrata's binary. Probes the checkout's `target/release`, `~/.local/bin` and `PATH`. |
+| `polyBinary` | auto | PolyStrata's `terminal/strata.py`. Its venv, engine, tokenizer tool and packs are found beside it. |
+| `memoryLimitGb` | — | Caps the memory of every server this widget starts. See *Memory cap*. |
 
 Selected model, tuning values, host and port are runtime state in
 `~/.local/state/omarchy/io.github.syjohnm.local-ai-server/settings.json`.
@@ -393,6 +396,70 @@ process of this widget's own in front of it. Switching models or changing builds
 automatically drains active `/slots`, saves prompt KV caches (`slot_kv.py save`),
 replaces or restarts the systemd user unit with the target model and tuned argv,
 and restores the prompt cache once the health endpoint responds.
+
+## Memory cap
+
+`memoryLimitGb` puts `MemoryMax` on every transient unit the widget starts,
+with `MemoryHigh` at 90% of it so the engine is throttled and reclaimed before
+anything is killed. Blank leaves the unit uncapped.
+
+It is worth setting on a machine whose RAM is smaller than the models it runs.
+A model that does not fit does not fail: it swaps until the desktop stops
+answering, which is not a state you can click your way out of. Under a cap the
+unit is killed, the panel shows the failure and the journal says why. The cap
+needs `systemd-run`; the `setsid` fallback has no unit to carry it.
+
+## RustingStrata and PolyStrata
+
+Two engines built for MoE models that do not fit in VRAM: they place the
+experts across VRAM and RAM themselves, which is why neither has a GPU-layer
+count or a `--n-cpu-moe`, and why a 35B-A3B model runs on an 8 GB card. They
+are not llama.cpp forks — the flags differ — so each is a backend of its own
+rather than an entry in the **Build** list.
+
+Both serve the OpenAI API, both answer `/health` with llama.cpp's own
+`{"status": ...}` (so the panel adopts and watches them like any other server),
+and neither supports the prompt-cache persistence: RustingStrata has the
+save/restore endpoints but no `GET /slots` to enumerate them through, which is
+what the plugin's cache sweep needs.
+
+The shared **Tuning** rows that apply reach each engine's own flag:
+
+| Row | RustingStrata | PolyStrata |
+|---|---|---|
+| Context | `--ctx` | `--max-context` |
+| Threads | `--threads` | `--threads` |
+| KV cache k/v | `--k` / `--v` (`f16`, `q8`, `q4`, `q2`, `turbo*`) | `--kv`, from the **k** control only (`fp16`, `q8_0`, `q4_0`) |
+| Slots | `--parallel` | `--parallel` |
+| Model alias | `--alias` | the model's id in `/v1/models` |
+| Expert RAM (MB) | `--max-ram` | `--ram-experts-mib` |
+| Vision projector | `--mmproj` (`none` when off) | — |
+| Paste args | appended to the launch line | appended to the **engine's** arguments |
+
+**Expert RAM** is the row that matters on a machine smaller than the model: on
+RustingStrata it caps the host RAM the engine owns, so it places fewer experts
+in memory instead of being killed by the cap around the unit; on PolyStrata it
+is the RAM held for the experts outside VRAM. Blank leaves each engine's own
+default. Everything else either engine takes — `--think`, `--thinking-budget`,
+`--mtp`, `--lock-experts`, `--kv-resident` — goes in the **Paste args** row,
+which is stored per model like every other tuning value and passed verbatim.
+
+Rates: RustingStrata exposes no `GET /slots` and logs no per-request timings,
+so the bar shows its state but no throughput. PolyStrata's `/slots` carries
+`is_processing`, so busy/idle and the restart drain work; it has no decode
+counter, so no live rate comes out of it either.
+
+**PolyStrata needs two things beside the GGUF**, and the widget produces both
+at launch:
+
+* a **run config** (`polystrata.json` in the state folder), rewritten on every
+  start from the tuning the page holds, so it can never drift from the controls
+  the way a file written once by `setup.py` does;
+* a **tokenizer pack**, built once per model alias under the checkout's
+  `packs/` and reused afterwards. A pack the project's own setup already made
+  is reused when the model's **alias** matches its name — so set the alias to
+  that name (`qwen36-hauhau`, say) rather than letting a second pack be built
+  from the GGUF.
 
 ## Router mode
 
