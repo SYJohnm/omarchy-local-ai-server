@@ -7689,6 +7689,33 @@ Panel {
         property var history: root.rateHistory
         onHistoryChanged: requestPaint()
 
+        // The sample under the pointer, -1 when it is elsewhere: its rate is
+        // written beside a mark on the curve.
+        readonly property int probe: sparkHover.containsMouse && history.length > 1
+          ? Math.max(0, Math.min(history.length - 1,
+              Math.round(sparkHover.mouseX / width * (history.length - 1))))
+          : -1
+        onProbeChanged: requestPaint()
+        // A MouseArea, not a HoverHandler: its mouseX follows the pointer.
+        MouseArea { id: sparkHover; anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.NoButton }
+        PanelText {
+          visible: sparkCanvas.probe >= 0
+          text: sparkCanvas.probe >= 0
+            ? (Math.round(sparkCanvas.history[sparkCanvas.probe] * 10) / 10) + " t/s" : ""
+          font.pixelSize: root.fontSizeSmall
+          // Beside the mark, on whichever side has room.
+          readonly property real at: sparkCanvas.probe / Math.max(1, sparkCanvas.history.length - 1) * sparkCanvas.width
+          x: at + width + Style.space(6) > sparkCanvas.width ? at - width - Style.space(4) : at + Style.space(4)
+          y: 0
+          // The card's own colour behind it, so the curve does not cross the figures.
+          Rectangle {
+            anchors.fill: parent
+            anchors.margins: -1
+            z: -1
+            color: Commons.Color.popups.background
+          }
+        }
+
         onPaint: {
           var ctx = getContext("2d")
           ctx.clearRect(0, 0, width, height)
@@ -7729,6 +7756,16 @@ Panel {
           ctx.strokeStyle = accent
           ctx.lineWidth = 1.5
           ctx.stroke()
+
+          if (sparkCanvas.probe >= 0) {
+            var px = sparkCanvas.probe * step
+            var py = height - (list[sparkCanvas.probe] / maxVal) * (height - 4) - 2
+            ctx.lineWidth = 1
+            ctx.strokeStyle = Qt.rgba(accent.r, accent.g, accent.b, 0.5)
+            ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, height); ctx.stroke()
+            ctx.fillStyle = accent
+            ctx.beginPath(); ctx.arc(px, py, 2.5, 0, 2 * Math.PI); ctx.fill()
+          }
         }
       }
 
