@@ -14,6 +14,7 @@ import "Params.js" as Params
 import "Profiles.js" as Profiles
 import "ModelsIni.js" as ModelsIni
 import "Instances.js" as Instances
+import "Harness.js" as Harness
 import "LlamaArgs.js" as LlamaArgs
 
 
@@ -2167,6 +2168,73 @@ Panel {
   // Read from the processes themselves while the panel is open: an adopted
   // server is whatever answers on its port, not what the settings would launch.
   property var serverStats: ({})
+  // ---- Writing a server into an agent harness (Harness.js) ----
+  //
+  // Read, then write: the server is asked which model it answers to and the
+  // harness's file is read in one step; Harness.write turns that into the new
+  // text; the second step keeps a copy of the old file beside it and writes
+  // in place, so the file keeps its permissions (it may hold keys).
+  property int harnessOpen: -1          // the sheet showing the harness row
+  property string harnessNote: ""
+  property var harnessJob: null
+  function writeHarness(index, id, home) {
+    var h = Harness.get(String(id).toLowerCase())
+    var snap = root.instanceState(index)
+    if (!h) { root.harnessNote = "Unknown harness: " + id; return }
+    if (!snap.running) { root.harnessNote = "Server " + index + " is not running."; return }
+    if (harnessReadProc.running || harnessWriteProc.running) return
+    var dir = String(home || "") !== "" ? String(home) : Quickshell.env("HOME")
+    root.harnessJob = { harness: h, index: index, port: snap.port, path: dir + "/" + h.path }
+    root.harnessNote = h.label + ": reading…"
+    harnessReadProc.command = ["sh", "-c",
+      'curl -s -m 3 "http://$1:$2/v1/models"; printf "\\n\\036\\n"; cat -- "$3" 2>/dev/null',
+      "_", root.host, String(snap.port), root.harnessJob.path]
+    harnessReadProc.running = true
+  }
+  Process {
+    id: harnessReadProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var job = root.harnessJob
+        if (!job) return
+        var cut = text.indexOf("\n\x1e\n")
+        var model = ""
+        try { model = String(JSON.parse(text.slice(0, cut)).data[0].id || "") } catch (e) {}
+        var stat = root.serverStats[String(job.port)]
+        var result = Harness.write(job.harness.id, cut === -1 ? "" : text.slice(cut + 3), {
+          baseUrl: "http://" + root.host + ":" + job.port + "/v1",
+          port: job.port,
+          model: model,
+          ctx: stat ? stat.ctx : 0,
+          label: Backends.get(Instances.backendOf(root.backend, job.index)).label
+        })
+        if (result.error) {
+          root.harnessNote = job.harness.label + ": " +
+            (result.error === "not found" ? "no ~/" + job.harness.path : result.error)
+          root.harnessJob = null
+          return
+        }
+        job.note = model + " → " + job.harness.label + " (" + result.note + ")"
+        harnessWriteProc.command = ["sh", "-c",
+          '[ -e "$1" ] && cp -p -- "$1" "$1.bak-local-ai"; mkdir -p -- "$(dirname -- "$1")" && printf %s "$2" > "$1"',
+          "_", job.path, result.text]
+        harnessWriteProc.running = true
+      }
+    }
+  }
+  Process {
+    id: harnessWriteProc
+    onExited: function(code) {
+      var job = root.harnessJob
+      root.harnessJob = null
+      if (!job) return
+      root.harnessNote = code === 0
+        ? job.note + ". The old file is kept beside it as .bak-local-ai."
+        : job.harness.label + ": could not write ~/" + job.harness.path
+    }
+  }
+
   property real serverStatsAtMs: 0
   Process {
     id: serverStatsProc
@@ -4073,6 +4141,12 @@ Panel {
     function log(): void { root.showingSettings = false; root.showingLogs = true; root.open() }
     // The Tuning page on one instance's profile.
     function tune(index: int): void { root.tuningTarget = Math.max(0, index); page("Tuning") }
+    // Write a running server into a harness's config: pi, hermes or dsh.
+    // `home` is the home directory to write under; empty is the real one.
+    function writeProfile(index: int, harness: string, home: string): void {
+      root.harnessOpen = index
+      root.writeHarness(index, harness, home)
+    }
     function setup(): void { root.startSetup(); root.open() }
     // Everything needed to work out why something is not running, as one
     // JSON document:
@@ -8927,9 +9001,51 @@ Panel {
                     onChanged: function(v) { root.setInstanceBuild(instRow.index, v) }
                   }
 
+                  // Point an agent harness at this server: the row of
+                  // harnesses opens under the buttons.
+                  RowLayout {
+                    Layout.fillWidth: true
+                    visible: root.harnessOpen === instRow.index && instRow.up
+                    spacing: Style.space(6)
+                    PanelText {
+                      text: "Write profile to"
+                      font.pixelSize: root.fontSizeSmall
+                      opacity: 0.7
+                    }
+                    Item { Layout.fillWidth: true }
+                    Repeater {
+                      model: Harness.LIST
+                      PaperButton {
+                        required property var modelData
+                        small: true
+                        text: modelData.label
+                        tooltipText: "~/" + modelData.path
+                        onClicked: root.writeHarness(instRow.index, modelData.id, "")
+                      }
+                    }
+                  }
+                  PanelText {
+                    Layout.fillWidth: true
+                    visible: root.harnessOpen === instRow.index && instRow.up && root.harnessNote !== ""
+                    text: root.harnessNote
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: root.fontSizeSmall
+                    opacity: 0.7
+                  }
+
                   RowLayout {
                     Layout.fillWidth: true
                     spacing: Style.space(6)
+
+                    TextAction {
+                      visible: instRow.up
+                      text: "Profile ›"
+                      active: root.harnessOpen === instRow.index
+                      onClicked: {
+                        root.harnessNote = ""
+                        root.harnessOpen = root.harnessOpen === instRow.index ? -1 : instRow.index
+                      }
+                    }
                     Item { Layout.fillWidth: true }
 
                     PaperButton {

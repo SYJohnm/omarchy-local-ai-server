@@ -323,6 +323,23 @@ with several servers there would be no honest way to report their state.
 Lowering the number stops the instances above it, including ones left running
 by a previous session.
 
+## Pointing an agent harness at a server
+
+Without a router a server is one port and one model. **Profile ›** on a running
+server's sheet writes that server into a harness's own configuration:
+
+| Harness | File | What is written |
+| --- | --- | --- |
+| pi | `~/.pi/agent/models.json` | the provider at this address (or a new `local-<port>`): model id, context |
+| Hermes | `~/.hermes/config.yaml` | `model.default`, `model.base_url`, `model.context_length` |
+| dsh | `~/.dsh/profiles/tui/cordis.patch.yml` | `baseURL` and `model` of the `llamacpp` entry |
+
+The model's name is the one the server answers to (`/v1/models`), the context
+the one it was started with. Nothing else in the file is touched, and the file
+as it was is kept beside it with the suffix `.bak-local-ai`. pi takes one
+provider a server; Hermes and dsh have one model, so the last server written
+is the one they use.
+
 ## Decision model alongside the chat model
 
 A System One decision model answers typed queries (Laya, Julia-1, lev) on its
@@ -544,6 +561,7 @@ qs -p /usr/share/omarchy/shell ipc call local-ai-server status   # JSON: running
 qs -p /usr/share/omarchy/shell ipc call local-ai-server repair   # heal the relay unit/state
 qs -p /usr/share/omarchy/shell ipc call local-ai-server tune 1   # Tuning page on instance 1's profile
 qs -p /usr/share/omarchy/shell ipc call local-ai-server log      # the log view
+qs -p /usr/share/omarchy/shell ipc call local-ai-server writeProfile 0 pi ""   # point pi (or hermes, dsh) at server 0
 qs -p /usr/share/omarchy/shell ipc call local-ai-server start
 qs -p /usr/share/omarchy/shell ipc call local-ai-server stop
 qs -p /usr/share/omarchy/shell ipc call local-ai-server model /path/to/model.gguf
