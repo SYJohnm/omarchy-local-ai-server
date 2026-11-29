@@ -360,6 +360,19 @@ function cutAtWord(text, max) {
   return head.replace(/[\s\-_·\/.:]+$/, "") + "…"
 }
 
+// A path cut to `max` characters by its folders, never inside a name: the end
+// is what is read (the binary, the models folder), so the start is what goes.
+function tailPath(path, max) {
+  var s = String(path === undefined || path === null ? "" : path)
+  var limit = parseInt(max, 10)
+  if (!isFinite(limit) || limit < 4 || s.length <= limit) return s
+  var parts = s.split("/")
+  var kept = parts.pop()
+  while (parts.length && kept.length + parts[parts.length - 1].length + 3 <= limit)
+    kept = parts.pop() + "/" + kept
+  return "…/" + kept
+}
+
 // A file's name under the folder that holds it: when the folder is named after
 // the model, only what tells the files apart is left ("IQ3_M", "Q4_K_M").
 function leafLabel(label, path) {
@@ -906,6 +919,7 @@ if (typeof module !== "undefined") {
     baseName: baseName,
     shortName: shortName,
     cutAtWord: cutAtWord,
+    tailPath: tailPath,
     leafLabel: leafLabel,
     baseModelName: baseModelName,
     isMtpName: isMtpName,

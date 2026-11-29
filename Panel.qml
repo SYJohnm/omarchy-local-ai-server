@@ -2360,8 +2360,12 @@ Panel {
     id: wordText
     property string full: ""
     property real room: wordText.width
+    // A path keeps its end, cut between folders.
+    property bool path: false
     FontMetrics { id: wordMetrics; font: wordText.font }
-    text: Model.cutAtWord(wordText.full, Math.floor(wordText.room / wordMetrics.averageCharacterWidth))
+    readonly property int budget: Math.floor(wordText.room / wordMetrics.averageCharacterWidth)
+    text: wordText.path ? Model.tailPath(wordText.full, wordText.budget)
+                        : Model.cutAtWord(wordText.full, wordText.budget)
     elide: Text.ElideRight
   }
 
@@ -2376,11 +2380,12 @@ Panel {
     property string tooltipText: ""
     property bool primary: false
     property bool able: true
+    property bool small: false          // a key inside a line of text (the instance counter)
     signal clicked()
     readonly property real drop: Style.space(2)
     readonly property bool down: pbMouse.pressed && pb.able
-    implicitWidth: pbText.implicitWidth + Style.space(20) + pb.drop
-    implicitHeight: pbText.implicitHeight + Style.space(10) + pb.drop
+    implicitWidth: pbText.implicitWidth + Style.space(pb.small ? 12 : 20) + pb.drop
+    implicitHeight: pbText.implicitHeight + Style.space(pb.small ? 2 : 10) + pb.drop
     opacity: pb.able ? 1.0 : 0.4
 
     Rectangle {
@@ -4924,7 +4929,7 @@ Panel {
   // describes the primary, reading the live tuning properties through
   // Profiles.snapshot -- the same values the old in-file accessor read, field
   // for field. `spec` points it at another instance instead: {model, build,
-  // binary, port, tuning}, where tuning is that model's resolved profile. One
+  // binary, port, tuning, backend}, where tuning is that model's resolved profile. One
   // builder serves every instance, so an extra server cannot drift from the
   // flags the primary would use for the same model.
   function buildLlamaArgs(spec) {
@@ -4946,7 +4951,7 @@ Panel {
       host: root.host,
       port: spec.port !== undefined ? spec.port : root.port,
       slotDir: expandPath(root.slotSaveDir),
-      backend: root.backend,
+      backend: spec.backend !== undefined ? spec.backend : root.backend,
       tuning: resolved,
       ownedFlags: root.ownedFlags,
       // The projector and the draft sitting beside the model being launched,
@@ -6543,7 +6548,11 @@ Panel {
             build: inst.resolvedBuild,
             binary: inst.binary,
             port: inst.port,
-            tuning: inst.tuning
+            tuning: inst.tuning,
+            // Its own backend, not the first server's: beside a Strata engine
+            // the builder took this for a non-llama.cpp launch and dropped
+            // every tuning flag.
+            backend: inst.backendId
           })
       var dir = expandPath(root.slotSaveDir)
       var cudaEnv = Hardware.isCuda(root.hardware)
@@ -7069,8 +7078,12 @@ Panel {
     // index is gone nothing would list it again -- so it goes down with the
     // runner. shutdownForRemoval only hands the stop to execDetached, which
     // outlives the object being destroyed.
+    // Only an index that left the count: a new count rebuilds every runner,
+    // and stopping them all took down the servers that were staying (adding
+    // an instance stopped the ones already running). A rebuilt runner adopts
+    // its server again.
     onObjectRemoved: function(index, object) {
-      if (object) object.shutdownForRemoval()
+      if (object && object.idx >= root.instanceCount) object.shutdownForRemoval()
     }
   }
 
@@ -7807,13 +7820,14 @@ Panel {
                   opacity: 0.15
                   elide: Text.ElideRight
                 }
-                PanelText {
-                  Layout.maximumWidth: settingsBinaryRow.width * 0.55
-                  text: root.activeBinary !== ""
+                WordText {
+                  path: true
+                  room: settingsBinaryRow.width * 0.55
+                  Layout.maximumWidth: room
+                  full: root.activeBinary !== ""
                         ? root.activeBinary.replace(Quickshell.env("HOME"), "~")
                         : "auto"
                   opacity: root.activeBinary !== "" ? 0.85 : 0.45
-                  elide: Text.ElideMiddle
                 }
               }
 
@@ -8146,13 +8160,14 @@ Panel {
                 opacity: 0.15
                 elide: Text.ElideRight
               }
-              PanelText {
-                text: root.configuredModelsDir !== ""
+              WordText {
+                path: true
+                full: root.configuredModelsDir !== ""
                       ? root.configuredModelsDir.replace(Quickshell.env("HOME"), "~")
                       : "auto"
                 opacity: 0.65
-                elide: Text.ElideMiddle
-                Layout.maximumWidth: parent.width * 0.45
+                room: parent.width * 0.45
+                Layout.maximumWidth: room
                 font.pixelSize: root.fontSizeSmall
               }
               PanelText {
@@ -8758,18 +8773,13 @@ Panel {
 
                 // The count lives in the widget's manifest settings, so it is
                 // written through omarchy-bar and applied to the live widget.
-                PanelText {
+                PaperButton {
+                  small: true
                   visible: root.canAddInstances
-                  text: root.icons.minus
-                  opacity: root.instanceCount > 1 ? 0.8 : 0.2
-                  font.pixelSize: root.iconSize
-                  MouseArea {
-                    anchors.fill: parent
-                    anchors.margins: -Style.space(4)
-                    cursorShape: Qt.PointingHandCursor
-                    enabled: root.instanceCount > 1
-                    onClicked: root.setWidgetSetting("instanceCount", root.instanceCount - 1)
-                  }
+                  text: "−"
+                  able: root.instanceCount > 1
+                  tooltipText: "Remove the last instance — its server is stopped"
+                  onClicked: root.setWidgetSetting("instanceCount", root.instanceCount - 1)
                 }
                 PanelText {
                   visible: root.canAddInstances
@@ -8777,18 +8787,13 @@ Panel {
                   opacity: 0.7
                   font.pixelSize: root.fontSizeSmall
                 }
-                PanelText {
+                PaperButton {
+                  small: true
                   visible: root.canAddInstances
-                  text: root.icons.plus
-                  opacity: root.instanceCount < Instances.MAX_INSTANCES ? 0.8 : 0.2
-                  font.pixelSize: root.iconSize
-                  MouseArea {
-                    anchors.fill: parent
-                    anchors.margins: -Style.space(4)
-                    cursorShape: Qt.PointingHandCursor
-                    enabled: root.instanceCount < Instances.MAX_INSTANCES
-                    onClicked: root.setWidgetSetting("instanceCount", root.instanceCount + 1)
-                  }
+                  text: "+"
+                  able: root.instanceCount < Instances.MAX_INSTANCES
+                  tooltipText: "Add an instance: its own port, model and build"
+                  onClicked: root.setWidgetSetting("instanceCount", root.instanceCount + 1)
                 }
                 PanelToolTip {
                   visible: instanceCountHover.hovered
@@ -9377,12 +9382,13 @@ Panel {
               anchors.margins: Style.space(8)
               spacing: Style.space(2)
 
-              WordText {
+              PanelText {
                 Layout.fillWidth: true
                 Layout.bottomMargin: Style.space(4)
-                full: root.tuneModel === "" ? "Pick a model for instance " + root.tuneIndex + " on the Server page"
+                text: root.tuneModel === "" ? "Pick a model for instance " + root.tuneIndex + " on the Server page first."
                                             : "Profile · " + Model.shortName(root.tuneModel)
                 opacity: root.tuneModel === "" ? 0.45 : 0.7
+                wrapMode: Text.WordWrap
               }
 
               Repeater {

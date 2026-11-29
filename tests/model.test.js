@@ -940,3 +940,12 @@ test("leafLabel drops the folder's name from the files inside it", () => {
   assert.strictEqual(leaf("LFM3-1.7B-Q4_K_M", "/m/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf"), "LFM3-1.7B-Q4_K_M")
   assert.strictEqual(leaf("model", "/m/model/model.gguf"), "model")
 })
+
+test("tailPath keeps the end of a path, cut between folders", () => {
+  const tail = require("../Model.js").tailPath
+  assert.strictEqual(tail("~/Assistant/engines/RustingStrata/target/release/rustingstrata", 30), "…/target/release/rustingstrata")
+  assert.strictEqual(tail("/run/media/sxy/marge/models", 16), "…/marge/models")
+  assert.strictEqual(tail("~/bin/llama", 30), "~/bin/llama")
+  // A name longer than the room is kept whole: the layout elides it.
+  assert.strictEqual(tail("/a/averyveryverylongbinaryname", 10), "…/averyveryverylongbinaryname")
+})

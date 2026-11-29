@@ -276,7 +276,7 @@ pattern.
 
 ## Start on login
 
-**Start on login** on the Server page starts the server by itself a few seconds
+**Start on login** in Settings (Backend section) starts the server by itself a few seconds
 after the shell comes up, so the endpoint is there without opening the panel. In
 router mode that brings up the router, and every model in the preset is servable
 straight away.
@@ -301,8 +301,15 @@ is still missing when this fires simply leaves the server stopped.
 **Server instances** (plugin settings, default 1) is how many persistent
 `llama-server` instances the widget manages. Each index gets its own transient
 unit, its own port (`host:port` and the ports above it), its own model and its
-own build, and the Server page lists them with per-row Start, Unload and
-Restart. The bar shows one number for the whole widget: generation rates are
+own build. The Server page shows every server as a sheet -- each instance, and
+the decision model -- with the engine on its tab (read from the binary that
+answers on the port, so an adopted server is named for what it is), then its
+address and owner, build, where it runs (GPU, CPU or both), VRAM and RAM,
+context and speed, and its own Restart and Unload/Start. The Tuning page has
+the same tabs: the first server keeps the full page, another instance shows its
+model's profile as rows (GPU layers, context, threads, batch, slots, alias,
+extra args), read at its next start. The endpoint the ports are allocated from
+is `host:port` in Settings. The bar shows one number for the whole widget: generation rates are
 added up, since that is what the machine is producing, while a prompt being
 read is a single event and the furthest-along one is reported instead.
 
@@ -322,7 +329,7 @@ A System One decision model answers typed queries (Laya, Julia-1, lev) on its
 own endpoint, costs almost no VRAM, and is most useful while a chat model is
 loaded. It used to be a third *backend*, so choosing it stopped the chat
 server — backwards for what it is. It is a companion now: **Decision model**
-on the Server page turns it on, and it runs whatever the chat side is doing,
+in Settings (Backend section) turns it on, and it runs whatever the chat side is doing,
 router mode included.
 
 **It picks its own llama.cpp build.** That is the point of it: decision models
