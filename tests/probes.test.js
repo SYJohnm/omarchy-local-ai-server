@@ -549,3 +549,33 @@ test("adoption refuses anything that is not the backend answering", () => {
   assert.strictEqual(B.isOwnServerReply("llamacpp", '{"status":"loading"}\n503'), false)
   assert.strictEqual(B.isOwnServerReply("llamacpp", ""), false)
 })
+
+// RustingStrata's binary and PolyStrata's front are not llama-servers, so they
+// are never run to be identified -- but they are launched, and by the same
+// rule: found in a checkout is held, approved is not, rewritable is blocked.
+test("llama_builds --gate holds a Strata engine until it is trusted", () => {
+  const home = tmpdir()
+  try {
+    const dir = path.join(home, "RustingStrata", "target", "release")
+    fs.mkdirSync(dir, { recursive: true })
+    const bin = path.join(dir, "rustingstrata")
+    fs.writeFileSync(bin, "#!/bin/sh\necho ran > " + path.join(home, "ran") + "\n", { mode: 0o755 })
+
+    const held = probe(home, ["--gate", bin, path.join(home, "absent")])
+    assert.strictEqual(held.length, 1, "a file that is not there has no verdict")
+    assert.strictEqual(held[0].needsApproval, true)
+    assert.deepStrictEqual(held[0].why, ["found by scanning"])
+
+    const trusted = probe(home, ["--gate", bin, "--trust", bin])
+    assert.strictEqual(trusted[0].needsApproval, false)
+    assert.deepStrictEqual(trusted[0].why, [])
+
+    fs.chmodSync(bin, 0o777)
+    const open = probe(home, ["--gate", bin, "--trust", bin])
+    assert.strictEqual(open[0].blocked, true, "approval reached a file others can rewrite")
+
+    assert.ok(!fs.existsSync(path.join(home, "ran")), "the gate ran the file it was asked about")
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})

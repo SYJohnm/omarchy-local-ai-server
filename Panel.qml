@@ -335,6 +335,38 @@ Panel {
   // purpose: naming a path says where to look, not that it is vouched for.
   property var approvedBuilds: []
   property bool buildsProbed: false
+  // The gate's verdict on the Strata engines' files (llama_builds.py --gate).
+  property var strataGates: []
+  property bool strataGateProbed: false
+  // One row per installed Strata engine, shaped like a llama.cpp build so the
+  // Builds list and the trust button serve both.
+  readonly property var engineBuilds: {
+    var out = []
+    var rs = root.strataBinary !== ""
+      ? Backends.engineGate(root.strataGates, "RustingStrata", root.strataBinary, []) : null
+    if (rs) out.push(rs)
+    var paths = Backends.polyStrataPaths(root.polyBinary)
+    var poly = root.polyBinary !== ""
+      ? Backends.engineGate(root.strataGates, "PolyStrata", root.polyBinary, [paths.python, paths.engine]) : null
+    if (poly) out.push(poly)
+    return out
+  }
+  readonly property bool engineGateReady: root.strataGateProbed
+    || (root.backend !== "rustingstrata" && root.backend !== "polystrata")
+  // Why the selected Strata engine may not be launched; empty when it may.
+  function engineHold() {
+    if (root.backend !== "rustingstrata" && root.backend !== "polystrata") return ""
+    // Closed until the gate has answered: a launch must not slip in before it.
+    if (!root.strataGateProbed) return "Still checking " + root.backendSpec.label + " — try again in a moment"
+    for (var i = 0; i < root.engineBuilds.length; i++) {
+      var b = root.engineBuilds[i]
+      if (b.path !== root.activeBinary || b.missing !== true) continue
+      return b.blocked === true
+        ? root.backendSpec.label + " is blocked: " + b.why.join(", ")
+        : root.backendSpec.label + " is not trusted yet — trust it in Settings › Builds"
+    }
+    return ""
+  }
   property string llamaBuild: ""
   readonly property var resolvedBuild:
     Backends.resolveBuild(root.llamaBuilds, root.llamaBuild, root.cacheTypeK, root.cacheTypeV)
@@ -1614,7 +1646,8 @@ Panel {
   // either been taken or was never needed.
   readonly property bool autoStartInputsReady:
     root.startOnLogin && root.adoptProbed && root.settingsLoaded &&
-    root.capabilitiesProbed && (root.backend !== "llamacpp" || root.buildsProbed)
+    root.capabilitiesProbed && (root.backend !== "llamacpp" || root.buildsProbed) &&
+    root.engineGateReady
 
   // A server that is already up spends the shot, whoever started it.
   function spendAutoStart() {
@@ -1635,6 +1668,7 @@ Panel {
     root.settingsLoaded && root.capabilitiesProbed &&
     // The build list decides which binary serves the model's cache types.
     (root.backend !== "llamacpp" || root.buildsProbed) &&
+    root.engineGateReady &&
     root.activeBinary !== "" &&
     !root.running && !root.starting && !root.stopping &&
     // Router mode loads per request and ollama needs no model named up front;
@@ -3998,14 +4032,15 @@ Panel {
   }
 
   readonly property string trustNote: {
-    if (root.heldBuilds.length === 0) return ""
+    var held = root.heldBuilds.concat(root.engineBuilds.filter(function(b) { return b.missing === true }))
+    if (held.length === 0) return ""
     // Each build's own reason is in its row; this says once what the rows are
     // evidence for, which is the part a per-row phrase cannot carry.
     var anyBlocked = false
-    for (var i = 0; i < root.heldBuilds.length; i++)
-      if (root.heldBuilds[i].blocked === true) anyBlocked = true
-    var out = "Builds are identified in a sandbox. Trusting one lets it run for real, "
-      + "so trust only the builds you know."
+    for (var i = 0; i < held.length; i++)
+      if (held[i].blocked === true) anyBlocked = true
+    var out = (root.heldBuilds.length > 0 ? "Builds are identified in a sandbox. " : "")
+      + "Trusting one lets it run for real, so trust only the builds you know."
     if (anyBlocked) out += " Blocked: another account can rewrite it."
     return out
   }
@@ -4202,6 +4237,10 @@ Panel {
               why: b.why || []
             }
           }),
+          engines: root.engineBuilds.map(function(b) {
+            return { path: b.path, engine: b.fork, why: b.why,
+                     gate: b.blocked ? "blocked" : (b.needsApproval ? "needs approval" : "launchable") }
+          }),
           approvedBuilds: root.approvedBuilds
         },
         hardware: root.hardware,
@@ -4347,7 +4386,39 @@ Panel {
       argv = argv.concat(["--trust"]).concat(root.approvedBuilds)
     buildsProbe.command = argv
     buildsProbe.running = true
+    root.probeEngineGate()
   }
+
+  // The Strata engines go through the same gate, without being run.
+  function probeEngineGate() {
+    if (engineGateProbe.running) return
+    var files = []
+    if (root.strataBinary !== "") files.push(root.strataBinary)
+    if (root.polyBinary !== "") {
+      var paths = Backends.polyStrataPaths(root.polyBinary)
+      files = files.concat([root.polyBinary, paths.python, paths.engine])
+    }
+    var argv = ["python3", root.pluginDir + "/llama_builds.py", "--gate"].concat(files)
+    if (root.approvedBuilds.length > 0)
+      argv = argv.concat(["--trust"]).concat(root.approvedBuilds)
+    engineGateProbe.command = argv
+    engineGateProbe.running = true
+  }
+
+  Process {
+    id: engineGateProbe
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var gates = []
+        try { gates = JSON.parse(String(text || "").trim() || "[]") } catch (e) { gates = [] }
+        root.strataGates = Array.isArray(gates) ? gates : []
+        root.strataGateProbed = true
+      }
+    }
+  }
+  onStrataBinaryChanged: if (root.capabilitiesProbed) root.probeEngineGate()
+  onPolyBinaryChanged: if (root.capabilitiesProbed) root.probeEngineGate()
 
   Process {
     id: buildsProbe
@@ -5133,6 +5204,11 @@ Panel {
       root.lastError = root.backendSpec.label + " binary not found — set it in plugin settings"
       return
     }
+    var hold = root.engineHold()
+    if (hold !== "") {
+      root.lastError = hold
+      return
+    }
     if (serverProc.running || root.stopping || startSweepProc.running) return
     root.lastError = ""
     root.lastExitWasCrash = false
@@ -5732,6 +5808,12 @@ Panel {
   function finishRestart() {
     restartDrainTimer.stop()
     root.restartPhase = ""
+    // Not stopped for a start the gate would refuse: it would stay down.
+    var hold = root.engineHold()
+    if (hold !== "") {
+      root.lastError = hold
+      return
+    }
     root.handleServerLine("[restart] stopping, then starting with the new configuration")
     root.restartAfterStop = true
     root.stopServer()
@@ -8544,7 +8626,7 @@ Panel {
               }
               Leader {}
               PanelText {
-                text: root.llamaBuilds.length + " found"
+                text: (root.llamaBuilds.length + root.engineBuilds.length) + " found"
                 opacity: 0.45
                 font.pixelSize: root.fontSizeSmall
               }
@@ -8569,7 +8651,7 @@ Panel {
             visible: root.settingsSection === "builds"
 
             Repeater {
-              model: root.llamaBuilds
+              model: root.llamaBuilds.concat(root.engineBuilds)
 
               delegate: Rectangle {
                 required property var modelData
@@ -8625,8 +8707,7 @@ Panel {
                     }
                     color: modelData.blocked === true || modelData.missing === true
                       ? Commons.Color.urgent
-                      : (modelData.needsApproval === true ? Commons.Color.warning
-                        : root.bar.foreground)
+                      : root.bar.foreground
                     opacity: modelData.needsApproval === true || modelData.blocked === true
                       || modelData.missing === true ? 0.8 : 0.42
                     elide: Text.ElideRight
@@ -8672,8 +8753,8 @@ Panel {
 
             PanelText {
               Layout.fillWidth: true
-              visible: root.llamaBuilds.length === 0
-              text: "No llama.cpp build detected yet"
+              visible: root.llamaBuilds.length + root.engineBuilds.length === 0
+              text: "No build detected yet"
               opacity: 0.45
               font.pixelSize: root.fontSizeSmall
             }

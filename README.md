@@ -132,6 +132,13 @@ came from — not because it appears, and not all of them out of habit. A build
 whose file another account on the machine can rewrite is marked `blocked` and
 cannot be trusted at all, since approval could not bind what runs later.
 
+RustingStrata's binary and PolyStrata's front go through the same gate, in the
+same Builds list. They are not run to be identified (there is nothing to read
+from them), but a copy found in a checkout under your home is held until you
+trust it, Start and Restart refuse it until then, and one whose files another
+account can rewrite is blocked. For PolyStrata that includes the engine and
+the Python of its venv.
+
 Without `bwrap` installed there is no safe way to identify an unvouched build,
 so those are listed unidentified rather than run unconfined. Each build is identified by
 remote, commit, date and GPU backend, plus the flags its `--help` accepts.

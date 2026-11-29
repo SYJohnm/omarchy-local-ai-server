@@ -649,6 +649,37 @@ function polyStrataPaths(script) {
   }
 }
 
+// Whether a Strata engine may be launched, from `llama_builds.py --gate`.
+// `front` is the file the user names and trusts; `companions` are the other
+// files of the same checkout that run with it. Trusting the front covers where
+// they came from, but nothing covers a file another account can rewrite.
+// Returns a row shaped like a llama.cpp build, or null before the probe has
+// answered for the front.
+function engineGate(entries, label, front, companions) {
+  function find(p) {
+    for (var i = 0; i < (entries || []).length; i++)
+      if (entries[i] && entries[i].path === p) return entries[i]
+    return null
+  }
+  var mine = find(front)
+  if (!mine) return null
+  var why = mine.blocked === true ? (mine.why || []).slice() : []
+  for (var c = 0; c < (companions || []).length; c++) {
+    var other = find(companions[c])
+    if (!other || other.blocked !== true) continue
+    var name = String(companions[c]).replace(/^.*\//, "")
+    for (var w = 0; w < (other.why || []).length; w++) why.push(name + " " + other.why[w])
+  }
+  var blocked = why.length > 0
+  var held = blocked || mine.needsApproval === true
+  return {
+    path: front, real: mine.real || front, fork: label,
+    why: blocked ? why : (mine.why || []),
+    blocked: blocked, needsApproval: !blocked && mine.needsApproval === true,
+    missing: held
+  }
+}
+
 // PolyStrata's run config: the JSON `strata.py serve --profile` reads, naming
 // the engine, the model, the engine's own flags, the tokenizer pack and the
 // model's id. The plugin writes it at launch, the way router mode writes its
@@ -950,6 +981,7 @@ if (typeof module !== "undefined") {
     polyStrataBinaryCandidates: polyStrataBinaryCandidates,
     rustingStrataLaunchArgs: rustingStrataLaunchArgs,
     polyStrataPaths: polyStrataPaths,
+    engineGate: engineGate,
     polyStrataRunConfig: polyStrataRunConfig,
     polyStrataLaunchArgs: polyStrataLaunchArgs,
     polyStrataTokenizerArgs: polyStrataTokenizerArgs,

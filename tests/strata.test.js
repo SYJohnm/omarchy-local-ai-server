@@ -247,3 +247,29 @@ test("a memory cap reaches the transient unit", () => {
   assert.deepEqual(Backends.detachedCommand(false, "unit", "run me", ["MemoryMax=1G"]),
                    ["setsid", "bash", "-lc", "umask 077; run me"])
 })
+
+// The Strata engines go through the gate llama.cpp builds go through. Trusting
+// the front answers where the checkout came from; it cannot answer for a file
+// of that checkout another account can rewrite.
+test("a Strata engine is held until trusted, and blocked by a rewritable companion", () => {
+  const engine = "/home/u/Assistant/engines/PolyStrata/engine/build-poly/strata-poly"
+  const held = [{ path: SCRIPT, real: SCRIPT, why: ["found by scanning"], blocked: false, needsApproval: true },
+                { path: engine, real: engine, why: ["found by scanning"], blocked: false, needsApproval: true }]
+  const row = Backends.engineGate(held, "PolyStrata", SCRIPT, [engine])
+  assert.equal(row.needsApproval, true)
+  assert.equal(row.missing, true)
+  assert.equal(row.fork, "PolyStrata")
+
+  // Trusted front: the companion's own "found by scanning" no longer matters.
+  const trusted = [{ ...held[0], why: [], needsApproval: false }, held[1]]
+  assert.equal(Backends.engineGate(trusted, "PolyStrata", SCRIPT, [engine]).missing, false)
+
+  const rewritable = [trusted[0], { ...held[1], why: ["writable by others"], blocked: true, needsApproval: false }]
+  const blocked = Backends.engineGate(rewritable, "PolyStrata", SCRIPT, [engine])
+  assert.equal(blocked.blocked, true)
+  assert.equal(blocked.needsApproval, false)
+  assert.deepEqual(blocked.why, ["strata-poly writable by others"])
+
+  // Before the probe has answered for the front there is no verdict to show.
+  assert.equal(Backends.engineGate([], "RustingStrata", RS, []), null)
+})

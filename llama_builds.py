@@ -2,6 +2,9 @@
 """Finds every llama-server build on this machine and says what each one is.
 
     llama_builds.py [EXTRA_PATH ...] [--trust APPROVED_PATH ...]
+    llama_builds.py --gate [PATH ...] [--trust APPROVED_PATH ...]
+
+The second form runs nothing: it only says whether each file clears the gate.
 
 People keep more than one build: the distribution package, a checkout of
 upstream llama.cpp, and forks carrying features upstream does not have yet
@@ -162,6 +165,32 @@ def provenance_doubt(path):
     return ["found by scanning"]
 
 
+def verdict(path, ok):
+    """(reasons, blocked) for one file; no reasons means it may be launched.
+    `ok` holds the realpaths the user approved."""
+    why = substitution_risk(path)
+    if why:
+        # Approval cannot reach this: see substitution_risk.
+        return why, True
+    return ([] if os.path.realpath(path) in ok else provenance_doubt(path)), False
+
+
+def gate_only(paths, approved):
+    """The same gate for a file that is not a llama-server: RustingStrata's
+    binary, PolyStrata's front and engine. Nothing is run, so nothing is
+    identified either -- the panel only needs to know whether to launch it."""
+    ok = set(os.path.realpath(os.path.expanduser(p)) for p in approved)
+    out = []
+    for p in paths:
+        p = os.path.expanduser(p)
+        if not os.path.isfile(p):
+            continue
+        why, blocked = verdict(p, ok)
+        out.append({"path": p, "real": os.path.realpath(p), "why": why,
+                    "blocked": blocked, "needsApproval": bool(why) and not blocked})
+    return out
+
+
 def candidates(extra, approved):
     """(paths to run, held entries). Every candidate goes through one gate.
 
@@ -182,14 +211,9 @@ def candidates(extra, approved):
         if real in seen:
             return
         seen.add(real)
-        why = substitution_risk(p)
+        why, blocked = verdict(p, ok)
         if why:
-            # Approval cannot reach this: see substitution_risk.
-            held.append({"path": p, "real": real, "why": why, "blocked": True})
-            return
-        why = [] if real in ok else provenance_doubt(p)
-        if why:
-            held.append({"path": p, "real": real, "why": why, "blocked": False})
+            held.append({"path": p, "real": real, "why": why, "blocked": blocked})
         else:
             run.append(p)
 
@@ -526,6 +550,9 @@ def parse_argv(args):
 
 
 def main():
+    if sys.argv[1:2] == ["--gate"]:
+        print(json.dumps(gate_only(*parse_argv(sys.argv[2:]))))
+        return
     raw_extra, approved = parse_argv(sys.argv[1:])
     extras = [os.path.expanduser(p) for p in raw_extra]
     paths, held = candidates(extras, approved)
