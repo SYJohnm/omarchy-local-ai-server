@@ -1353,7 +1353,8 @@ Panel {
     { field: "batchSize",   label: "Batch",       top: 65536,   tip: "Prompt batch size; 0 is the engine's default" },
     { field: "parallel",    label: "Slots (-np)", top: 64,      tip: "Requests served at once; empty is the engine's default" },
     { field: "modelAlias",  label: "Model alias", top: 0,       tip: "The name clients ask for" },
-    { field: "extraArgs",   label: "Extra args",  top: 0,       tip: "Arguments added to the launch line as written" }
+    { field: "extraArgs",   label: "Extra args",  top: 0,       tip: "Arguments added to the launch line as written" },
+    { field: "extraEnv",    label: "Environment", top: 0,       tip: "NAME=value pairs for the server process; CUDA_VISIBLE_DEVICES=-1 hides the GPU, so a CPU-only model holds no VRAM at all" }
   ]
 
   // The companion's own tuning, in the "systemone" profile namespace that
