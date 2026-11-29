@@ -70,6 +70,24 @@ function parsePromptProgressLine(line) {
   return res
 }
 
+// RustingStrata and PolyStrata say what they are doing as they go:
+//   "[14:34:38] request: POST /v1/chat/completions key=open model=m prompt=21470 tok stream=true tools=12"
+//   "[14:34:48] prefill: 864.4 tok/s, 8192 tok"
+//   "[14:34:54] decode: 3.5 tok/s, 7 tok"
+//   "[14:34:55] done: key=open model=m prompt=21470 tok (9394 cached) -> 12 tok in 0.80 s, decode 15.0 tok/s, prefill 778.9 tok/s, ..."
+// How much of the prompt is cached is only said at the end, so a prefill line
+// gives a rate and no percentage.
+// Returns {kind: "request"} | {kind: "pp"|"tg", tps} | {kind: "done", tg, pp} or null.
+function parseStrataLine(line) {
+  var text = String(line || "")
+  var m = text.match(/\b(prefill|decode): ([\d.]+) tok\/s, \d+ tok\b/)
+  if (m) return { kind: m[1] === "prefill" ? "pp" : "tg", tps: parseFloat(m[2]) }
+  m = text.match(/\bdone: .*\bdecode ([\d.]+) tok\/s, prefill ([\d.]+) tok\/s/)
+  if (m) return { kind: "done", tg: parseFloat(m[1]), pp: parseFloat(m[2]) }
+  if (/\brequest: POST \S+ .*\bprompt=\d+ tok\b/.test(text)) return { kind: "request" }
+  return null
+}
+
 // ik_llama.cpp logs no progress line and its /slots says nothing during
 // ingestion, but it logs where each batch starts:
 //   "INFO [    batch_pending_prompt] kv cache rm [p0, end) | ... id_slot=0 id_task=5 p0=1024"
@@ -901,6 +919,7 @@ if (typeof module !== "undefined") {
     parseTimingLine: parseTimingLine,
     parsePromptProgressLine: parsePromptProgressLine,
     parsePromptBatchLine: parsePromptBatchLine,
+    parseStrataLine: parseStrataLine,
     slotBusy: slotBusy,
     slotDecoded: slotDecoded,
     isSystemdNoise: isSystemdNoise,

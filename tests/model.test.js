@@ -949,3 +949,17 @@ test("tailPath keeps the end of a path, cut between folders", () => {
   // A name longer than the room is kept whole: the layout elides it.
   assert.strictEqual(tail("/a/averyveryverylongbinaryname", 10), "…/averyveryverylongbinaryname")
 })
+
+test("RustingStrata's running commentary gives prompt and generation rates", () => {
+  assert.deepStrictEqual(Model.parseStrataLine(
+    "[14:34:38] request: POST /v1/chat/completions key=open model=m prompt=21470 tok stream=true tools=12"),
+    { kind: "request" })
+  assert.deepStrictEqual(Model.parseStrataLine("[14:34:48] prefill: 864.4 tok/s, 8192 tok"), { kind: "pp", tps: 864.4 })
+  assert.deepStrictEqual(Model.parseStrataLine("[14:34:54] decode: 3.5 tok/s, 7 tok"), { kind: "tg", tps: 3.5 })
+  assert.deepStrictEqual(Model.parseStrataLine(
+    "[14:34:55] done: key=open model=m prompt=21470 tok (9394 cached) -> 12 tok in 0.80 s, decode 15.0 tok/s, prefill 778.9 tok/s, expert hit rate 71.5%, finish=stop"),
+    { kind: "done", tg: 15, pp: 778.9 })
+  assert.strictEqual(Model.parseStrataLine("[14:34:38] sampling: temp=0 top_k=0"), null)
+  // llama.cpp's own timing line is not one of these.
+  assert.strictEqual(Model.parseStrataLine("prompt eval time = 10 ms / 8 tokens ( 1 ms per token, 7.44 tokens per second)"), null)
+})

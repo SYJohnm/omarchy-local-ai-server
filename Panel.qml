@@ -6300,6 +6300,26 @@ Panel {
       return
     }
 
+    // RustingStrata / PolyStrata: their own running commentary, a rate at a
+    // time while the prompt is read and while tokens come out.
+    var strata = Model.parseStrataLine(text)
+    if (strata) {
+      root.lastRateAtMs = Date.now()
+      if (strata.kind === "request") {
+        root.ppActive = true; root.ppPercent = -1; root.ppTokensPerSec = 0; root.tokensPerSec = 0
+      } else if (strata.kind === "pp") {
+        root.ppActive = true; root.ppPercent = -1; root.ppTokensPerSec = strata.tps
+      } else {
+        root.ppActive = false
+        if (strata.kind === "done") root.ppTokensPerSec = strata.pp
+        var tg = strata.kind === "done" ? strata.tg : strata.tps
+        root.tokensPerSec = tg
+        root.pushRate(tg)
+      }
+      root.ppFromLog = root.ppActive
+      return
+    }
+
     var timing = Model.parseTimingLine(text)
     if (!timing) return
     if (timing.kind === "pp") {
@@ -6317,6 +6337,17 @@ Panel {
       // the server goes quiet, so a crash loses at most the last turn.
       if (root.savesSlots) slotAutosaveTimer.restart()
     }
+  }
+
+  // A Strata engine has no /slots to say a request is over: only its "done"
+  // line does. If the engine dies mid-prompt that line never comes, so a
+  // prompt with no news for half a minute (it reports every few seconds) is
+  // taken as ended rather than shown reading forever.
+  Timer {
+    interval: 10000
+    repeat: true
+    running: root.ppActive && root.ppFromLog && !Backends.supports(root.backend, "slotKv")
+    onTriggered: if (Date.now() - root.lastRateAtMs > 30000) { root.ppActive = false; root.ppFromLog = false }
   }
 
   // ---- Slot KV persistence (llama.cpp only) ----
