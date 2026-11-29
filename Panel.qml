@@ -7268,9 +7268,11 @@ Panel {
         visible: button.metric !== ""
         text: button.metric
         textFormat: Text.PlainText
-        // The floor is for a ticking number only, not for a lone "•".
+        // The floor is for a ticking number only, not for a lone "•". The
+        // number stays against its mark: right-aligned, a short reading like
+        // "0%" floated away from it across the empty slot.
         width: /\d/.test(text) ? Math.max(implicitWidth, Math.ceil(barMetric.advanceWidth)) : implicitWidth
-        horizontalAlignment: Text.AlignRight
+        horizontalAlignment: Text.AlignLeft
         color: root.bar.foreground
         font.family: root.bar.fontFamily
         font.pixelSize: Style.font.bodySmall
