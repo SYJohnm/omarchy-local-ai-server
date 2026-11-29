@@ -1312,6 +1312,37 @@ Panel {
 
   // Build choices for an extra instance, in the same shape and order as the
   // primary's picker.
+  // ---- Whose tuning the Tuning page shows ----
+  //
+  // The first server's tuning is the live properties the page has always
+  // edited. Another instance has no live copy: its rows read its model's
+  // profile and write single fields back to it, which is what its next start
+  // resolves (InstanceRunner.tuning).
+  property int tuningTarget: 0
+  readonly property int tuneIndex: root.tuningTarget < root.instanceCount ? root.tuningTarget : 0
+  readonly property string tuneBackend: Instances.backendOf(root.backend, root.tuneIndex)
+  readonly property string tuneModel: String(root.instanceModels[String(root.tuneIndex)] || "")
+  readonly property string tuneBuild: String(root.instanceBuilds[String(root.tuneIndex)] || "")
+  readonly property var tuneValues:
+    Profiles.resolveFor(root.profiles, root.tuneBackend, root.tuneModel, root.tuneBuild)
+  function setTuneField(field, value) {
+    if (root.tuneIndex === 0 || root.tuneModel === "") return
+    root.profiles = Profiles.setFieldFor(root.profiles, root.tuneBackend, root.tuneModel,
+                                         root.tuneBuild, field, value)
+    root.scheduleSettingsSave()
+  }
+  // What an extra instance's page offers: the launch values a second server
+  // is usually given. Everything else stays on its defaults.
+  readonly property var instanceTuningRows: [
+    { field: "gpuLayers",   label: "GPU layers",  top: 999,     tip: "Layers on the GPU: -1 lets the engine decide, 0 keeps the model on the CPU" },
+    { field: "contextSize", label: "Context",     top: 1048576, tip: "Context length in tokens; 0 is the engine's default" },
+    { field: "threads",     label: "Threads",     top: 512,     tip: "CPU threads; 0 lets the engine decide" },
+    { field: "batchSize",   label: "Batch",       top: 65536,   tip: "Prompt batch size; 0 is the engine's default" },
+    { field: "parallel",    label: "Slots (-np)", top: 64,      tip: "Requests served at once; empty is the engine's default" },
+    { field: "modelAlias",  label: "Model alias", top: 0,       tip: "The name clients ask for" },
+    { field: "extraArgs",   label: "Extra args",  top: 0,       tip: "Arguments added to the launch line as written" }
+  ]
+
   // The companion's own tuning, in the "systemone" profile namespace that
   // InstanceRunner already resolves for it. Kept apart from the chat side on
   // purpose: the point of the companion is that it runs alongside, so its
@@ -2297,6 +2328,32 @@ Panel {
     FontMetrics { id: wordMetrics; font: wordText.font }
     text: Model.cutAtWord(wordText.full, Math.floor(wordText.room / wordMetrics.averageCharacterWidth))
     elide: Text.ElideRight
+  }
+
+  // A small index tab to pick one thing among a few, as on a file box.
+  component IndexTab: Rectangle {
+    id: itab
+    property string text: ""
+    property string tooltip: ""
+    property bool current: false
+    signal clicked()
+    implicitWidth: itabText.implicitWidth + Style.space(12)
+    implicitHeight: itabText.implicitHeight + Style.space(8)
+    radius: Style.space(3)
+    color: itab.current ? Commons.Color.accent
+      : Qt.alpha(root.bar.foreground, itabHover.hovered ? 0.22 : 0.12)
+    PanelText {
+      id: itabText
+      anchors.centerIn: parent
+      text: itab.text
+      font.pixelSize: root.fontSizeSmall
+      font.bold: true
+      color: itab.current ? Commons.Color.popups.background : root.bar.foreground
+      opacity: itab.current ? 1.0 : 0.75
+    }
+    HoverHandler { id: itabHover; cursorShape: Qt.PointingHandCursor }
+    TapHandler { onTapped: itab.clicked() }
+    PanelToolTip { visible: itabHover.hovered && itab.tooltip !== ""; text: itab.tooltip }
   }
 
   component ValueRow: Rectangle {
@@ -3738,6 +3795,8 @@ Panel {
       root.open()
     }
     function settings(): void { root.openSettings(); root.open() }
+    // The Tuning page on one instance's profile.
+    function tune(index: int): void { root.tuningTarget = Math.max(0, index); page("Tuning") }
     function setup(): void { root.startSetup(); root.open() }
     // Everything needed to work out why something is not running, as one
     // JSON document:
@@ -7370,45 +7429,6 @@ Panel {
               Layout.fillWidth: true
             }
           }
-
-          Button {
-            bordered: true
-            text: {
-              if (root.takingOver) return "…"
-              if (root.canTakeOver) return "Take over"
-              if (root.switching) return "Force"
-              if (root.configChanged) return "Restart"
-              return root.starting || root.running ? "Stop" : "Start"
-            }
-            enabled: !root.stopping && !root.takingOver &&
-                     (root.canTakeOver || root.starting || !root.running || root.canStop)
-            tooltipText: {
-              if (root.canTakeOver) return "Stop the system service and run an instance this widget controls"
-              if (root.switching)
-                return "Restart now, cutting off the requests still running"
-              if (root.configChanged)
-                return "Restart with the new model and tuning — running requests finish first" +
-                       (root.savesSlots ? ", the prompt cache is kept" : "") +
-                       "; clients are refused while it loads"
-              return ""
-            }
-            onClicked: {
-              if (root.canTakeOver) root.takeOver()
-              else if (root.switching) root.forceSwitch()
-              else if (root.configChanged) root.switchServer()
-              else root.toggleServer()
-            }
-          }
-
-          // Stop stays reachable while the main button is Restart or Force.
-          Button {
-            bordered: true
-            visible: root.configChanged || root.switching
-            text: "■"
-            tooltipText: "Stop the server"
-            enabled: !root.stopping && root.canStop
-            onClicked: root.stopServer()
-          }
         }
 
         PanelSeparator { Layout.fillWidth: true }
@@ -8771,25 +8791,45 @@ Panel {
                       }
                     }
 
+                    // The first server's Restart is also what applies a changed
+                    // model or tuning: it waits for running requests, and
+                    // pressed again while it waits it stops waiting (Force).
                     Button {
                       bordered: true
-                      visible: !instRow.isPrimary
-                      text: "Restart"
-                      tooltipText: "Stop and start this instance with its current model and build"
-                      enabled: instRow.up && !instRow.pending && !!instRow.snap.canStop
-                      onClicked: root.restartInstance(instRow.index)
+                      text: instRow.isPrimary && root.switching ? "Force" : "Restart"
+                      tooltipText: !instRow.isPrimary
+                        ? "Stop and start this instance with its current model and build"
+                        : (root.switching
+                            ? "Restart now, cutting off the requests still running"
+                            : (root.configChanged
+                                ? "Restart with the new model and tuning — running requests finish first" +
+                                  (root.savesSlots ? ", the prompt cache is kept" : "") +
+                                  "; clients are refused while it loads"
+                                : "Stop and start this server with its current model and tuning"))
+                      enabled: instRow.isPrimary
+                        ? (root.switching || (root.running && root.canStop && !root.stopping))
+                        : (instRow.up && !instRow.pending && !!instRow.snap.canStop)
+                      onClicked: {
+                        if (!instRow.isPrimary) root.restartInstance(instRow.index)
+                        else if (root.switching) root.forceSwitch()
+                        else if (root.configChanged) root.switchServer()
+                        else root.finishRestart()
+                      }
                     }
 
                     Button {
                       bordered: true
-                      text: instRow.up || instRow.snap.starting ? "Unload" : "Start"
+                      text: instRow.isPrimary && root.takingOver ? "…"
+                        : (instRow.isPrimary && root.canTakeOver ? "Take over"
+                        : (instRow.up || instRow.snap.starting ? "Unload" : "Start"))
                       tooltipText: instRow.isPrimary
-                        ? ""
+                        ? (root.canTakeOver ? "Stop the system service and run an instance this widget controls" : "")
                         : (instRow.snap.launchable || instRow.up
                             ? ""
                             : "Needs a model, a llama.cpp build, a free port and a systemd user session")
                       enabled: instRow.isPrimary
-                        ? (!root.stopping && (root.running ? root.canStop : true))
+                        ? (!root.stopping && !root.takingOver &&
+                           (root.canTakeOver || root.starting || !root.running || root.canStop))
                         // ownsUnit, not canStop: canStop requires `running`,
                         // so Unload rendered and stayed disabled for the
                         // whole startup window -- up to startupTimeoutSec,
@@ -8799,9 +8839,11 @@ Panel {
                         : (instRow.up || instRow.snap.starting
                             ? !!instRow.snap.ownsUnit && !instRow.snap.stopping
                             : !!instRow.snap.launchable)
-                      onClicked: instRow.isPrimary
-                        ? root.toggleServer()
-                        : root.toggleInstance(instRow.index)
+                      onClicked: {
+                        if (!instRow.isPrimary) root.toggleInstance(instRow.index)
+                        else if (root.canTakeOver) root.takeOver()
+                        else root.toggleServer()
+                      }
                     }
                   }
 
@@ -8820,15 +8862,37 @@ Panel {
 
               // The decision model is a server too: same sheet, read-only here.
               ServerSheet {
+                id: decisionSheet
                 visible: root.decisionEnabled && !!root.decisionState
                 snap: root.decisionState || ({})
                 engine: "System One"
                 title: snap.model ? Model.shortName(snap.model) : "No model selected"
 
-                TextAction {
-                  Layout.alignment: Qt.AlignRight
-                  text: "Decision page ›"
-                  onClicked: root.currentPage = root.pageNames.length - 1
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  TextAction {
+                    text: "Decision page ›"
+                    onClicked: root.currentPage = root.pageNames.length - 1
+                  }
+                  Item { Layout.fillWidth: true }
+                  Button {
+                    bordered: true
+                    text: "Restart"
+                    tooltipText: "Stop and start the decision model with its current model and build"
+                    enabled: !!decisionSheet.snap.running && !!decisionSheet.snap.canStop &&
+                             !decisionSheet.snap.stopping
+                    onClicked: { var r = root.decisionRunner(); if (r) r.restart() }
+                  }
+                  Button {
+                    bordered: true
+                    text: decisionSheet.snap.running || decisionSheet.snap.starting ? "Unload" : "Start"
+                    enabled: decisionSheet.snap.running || decisionSheet.snap.starting
+                      ? !!decisionSheet.snap.ownsUnit && !decisionSheet.snap.stopping
+                      : !!decisionSheet.snap.launchable
+                    onClicked: root.toggleDecision()
+                  }
                 }
               }
 
@@ -9196,6 +9260,85 @@ Panel {
             anchors.fill: parent
             spacing: Style.space(6)
             visible: root.currentPage === 2
+
+            // Which server's tuning this is, on the same tabs as the sheets.
+            // A Flow: with many instances the tabs take a second line.
+            Flow {
+              Layout.fillWidth: true
+              visible: root.multiInstance || root.decisionEnabled
+              spacing: Style.space(4)
+
+              Repeater {
+                model: root.instanceCount
+                delegate: IndexTab {
+                  required property int index
+                  current: index === root.tuneIndex
+                  text: index + " · " + Backends.get(Instances.backendOf(root.backend, index)).label
+                  onClicked: root.tuningTarget = index
+                }
+              }
+              IndexTab {
+                visible: root.decisionEnabled
+                text: "System One"
+                tooltip: "The decision model is tuned on its own page"
+                onClicked: root.currentPage = root.pageNames.length - 1
+              }
+            }
+
+            // An extra instance: its model's profile, a field a row.
+            ColumnLayout {
+              Layout.fillWidth: true
+              Layout.fillHeight: true
+              visible: root.tuneIndex !== 0
+              spacing: Style.space(2)
+
+              WordText {
+                Layout.fillWidth: true
+                Layout.bottomMargin: Style.space(4)
+                full: root.tuneModel === "" ? "Pick a model for instance " + root.tuneIndex + " on the Server page"
+                                            : "Profile · " + Model.shortName(root.tuneModel)
+                opacity: root.tuneModel === "" ? 0.45 : 0.7
+              }
+
+              Repeater {
+                model: root.tuneModel === "" ? [] : root.instanceTuningRows
+                delegate: ValueRow {
+                  id: tuneRow
+                  required property var modelData
+                  Layout.fillWidth: true
+                  label: tuneRow.modelData.label
+                  tooltip: tuneRow.modelData.tip
+                  hint: "default"
+                  value: {
+                    var v = root.tuneValues[tuneRow.modelData.field]
+                    return v === undefined || v === null ? "" : String(v)
+                  }
+                  IntValidator { id: tuneRowInt; bottom: -1; top: tuneRow.modelData.top }
+                  inputValidator: tuneRow.modelData.top > 0 ? tuneRowInt : null
+                  onCommitted: function(committedText) {
+                    root.setTuneField(tuneRow.modelData.field, String(committedText).trim())
+                  }
+                }
+              }
+
+              PanelText {
+                Layout.fillWidth: true
+                Layout.topMargin: Style.space(6)
+                visible: root.tuneModel !== ""
+                text: "Read when instance " + root.tuneIndex + " next starts: Restart it on the Server page to apply."
+                opacity: 0.5
+                wrapMode: Text.WordWrap
+                font.pixelSize: root.fontSizeSmall
+              }
+              Item { Layout.fillHeight: true }
+            }
+
+            // The first server: the page as it always was (not re-indented).
+            ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: root.tuneIndex === 0
+            spacing: Style.space(6)
 
             // Whose values these are. Without it the page is ambiguous the
             // moment two models are tuned differently: the same controls show
@@ -11243,6 +11386,7 @@ Panel {
             Item { Layout.fillHeight: true }
 
 
+          }
           }
 
           // Decision ----------------------------------------------------

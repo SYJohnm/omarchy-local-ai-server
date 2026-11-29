@@ -176,6 +176,17 @@ function setField(profiles, backend, model, field, value) {
   return out
 }
 
+// One field written where it takes effect for that build: on the build's own
+// profile when that already overrides the field, on the model's otherwise.
+function setFieldFor(profiles, backend, model, build, field, value) {
+  var specific = build ? getFor(profiles, backend, model, build) : null
+  if (!specific || specific[field] === undefined) return setField(profiles, backend, model, field, value)
+  var next = {}
+  for (var k in specific) next[k] = specific[k]
+  next[field] = value
+  return setFor(profiles, backend, model, build, next)
+}
+
 // The live values as a storable object.
 function snapshot(source) {
   var out = {}
@@ -287,6 +298,7 @@ if (typeof module !== "undefined") {
     set: set,
     setFor: setFor,
     setField: setField,
+    setFieldFor: setFieldFor,
     diff: diff,
     remove: remove,
     removeFor: removeFor,

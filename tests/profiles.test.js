@@ -155,3 +155,18 @@ test("removeFor drops one build and keeps common and the other build", () => {
   assert.strictEqual(Profiles.getFor(store, "llamacpp", "/m/q.gguf", build), null)
   assert.strictEqual(Profiles.get(store, "llamacpp", "/m/q.gguf").contextSize, "4096")
 })
+
+test("setFieldFor writes where the build reads the field from", () => {
+  const P = require("../Profiles.js")
+  let store = P.setField({}, "llamacpp", "/m/a.gguf", "contextSize", "4096")
+  // No build profile: the model's own.
+  store = P.setFieldFor(store, "llamacpp", "/m/a.gguf", "/b/llama", "contextSize", "8192")
+  assert.strictEqual(P.get(store, "llamacpp", "/m/a.gguf").contextSize, "8192")
+  assert.strictEqual(P.getFor(store, "llamacpp", "/m/a.gguf", "/b/llama"), null)
+  // The build overrides the field: written there, or the edit would not show.
+  store = P.setFor(store, "llamacpp", "/m/a.gguf", "/b/llama", { contextSize: "2048", threads: "4" })
+  store = P.setFieldFor(store, "llamacpp", "/m/a.gguf", "/b/llama", "contextSize", "16384")
+  assert.strictEqual(P.resolveFor(store, "llamacpp", "/m/a.gguf", "/b/llama").contextSize, "16384")
+  assert.strictEqual(P.resolveFor(store, "llamacpp", "/m/a.gguf", "/b/llama").threads, "4")
+  assert.strictEqual(P.get(store, "llamacpp", "/m/a.gguf").contextSize, "8192")
+})
