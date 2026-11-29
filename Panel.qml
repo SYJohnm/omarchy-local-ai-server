@@ -7261,14 +7261,14 @@ Panel {
         // breathes. Idle or stopped, nothing runs.
         property real leaf: 0
         SequentialAnimation on leaf {
-          running: mark.busy && root.visible
+          running: mark.busy && root.visible && !Style.reduceMotion
           loops: Animation.Infinite
           NumberAnimation { to: 1; duration: Style.duration(700); easing.type: Easing.InOutSine }
           NumberAnimation { to: 0; duration: Style.duration(700); easing.type: Easing.InOutSine }
           onRunningChanged: if (!running) mark.leaf = 0
         }
         SequentialAnimation on opacity {
-          running: mark.starting && root.visible
+          running: mark.starting && root.visible && !Style.reduceMotion
           loops: Animation.Infinite
           NumberAnimation { to: 0.4; duration: Style.duration(500); easing.type: Easing.InOutSine }
           NumberAnimation { to: 1; duration: Style.duration(500); easing.type: Easing.InOutSine }
