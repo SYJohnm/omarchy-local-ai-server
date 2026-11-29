@@ -345,8 +345,19 @@ test("a server's sheet is filled from what its process measures", () => {
     { label: "Runs on", detail: "GPU + CPU" },
     { label: "Memory", detail: "6.0 GB VRAM · 1.2 GB RAM" },
     { label: "Context", detail: "65,536 tokens" },
-    { label: "Speed", detail: "last 12.3 t/s" }
+    { label: "Generation", detail: "last 12.3 t/s" }
   ])
+  // Generation and prompt evaluation: a line each, for each server on its own.
+  const busy = { port: 8082, running: true, tokensPerSec: 21, ppActive: true, ppTokensPerSec: 58.44, ppPercent: 42 }
+  assert.deepStrictEqual(Instances.facts(busy, null, 0, "h", 0).slice(1), [
+    { label: "Generation", detail: "21.0 t/s" },
+    { label: "Prompt", detail: "58.4 t/s · 42%" }
+  ])
+  assert.deepStrictEqual(Instances.facts({ port: 1, running: true }, null, 0, "h", 700).slice(1),
+    [{ label: "Prompt", detail: "last 700.0 t/s" }])
+  assert.strictEqual(Instances.rateLine(busy), "tg 21.0 · pp 58.4 t/s · 42%")
+  assert.strictEqual(Instances.rateLine({ ppActive: true, ppPercent: -1 }), "pp…")
+  assert.strictEqual(Instances.rateLine({ running: true }), "")
   // Paged out by the kernel: said on its own line, an eighth column.
   const swapped = Instances.parseStats("8082\t7\tllama-server\t11168\t0\t8192\t1100000000\t986000\n")["8082"]
   assert.deepStrictEqual(

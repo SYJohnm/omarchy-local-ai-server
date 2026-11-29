@@ -403,10 +403,11 @@ function formatMem(mb) {
  * @param {object} inst      an instance snapshot
  * @param {object} [stat]    its parseStats entry, when it listens
  * @param {number} [lastRate] the last generation rate seen, tokens/s
+ * @param {number} [lastPrompt] the last prompt evaluation rate seen, tokens/s (after host)
  * @param {string} [host]     the address the servers listen on
  * @returns {{label: string, detail: string}[]}
  */
-function facts(inst, stat, lastRate, host) {
+function facts(inst, stat, lastRate, host, lastPrompt) {
   var s = inst || {}
   var rows = []
   var owner = ownerLabel(s)
@@ -426,11 +427,32 @@ function facts(inst, stat, lastRate, host) {
     if (stat.ctx > 0)
       rows.push({ label: "Context", detail: String(stat.ctx).replace(/\B(?=(\d{3})+$)/g, ",") + " tokens" })
   }
+  // Generation and prompt evaluation are two rates of one server: a line each.
   var tg = Number(s.tokensPerSec) || 0
   var last = Number(lastRate) || 0
   if (s.running && (tg > 0 || last > 0))
-    rows.push({ label: "Speed", detail: tg > 0 ? tg.toFixed(1) + " t/s" : "last " + last.toFixed(1) + " t/s" })
+    rows.push({ label: "Generation", detail: tg > 0 ? tg.toFixed(1) + " t/s" : "last " + last.toFixed(1) + " t/s" })
+  var pp = Number(s.ppTokensPerSec) || 0
+  var lastP = Number(lastPrompt) || 0
+  if (s.running && (s.ppActive || pp > 0 || lastP > 0)) {
+    var pct = Number(s.ppPercent)
+    var now = pp > 0 ? pp.toFixed(1) + " t/s" : (s.ppActive ? "evaluating" : "last " + lastP.toFixed(1) + " t/s")
+    rows.push({ label: "Prompt", detail: s.ppActive && pct >= 0 ? now + " · " + pct.toFixed(0) + "%" : now })
+  }
   return rows
+}
+
+/** One server's live rates on a line: "tg 21.0 · pp 58.4 t/s", "" when idle. */
+function rateLine(inst) {
+  var s = inst || {}
+  var tg = Number(s.tokensPerSec) || 0
+  var pp = Number(s.ppTokensPerSec) || 0
+  var pct = Number(s.ppPercent)
+  var parts = []
+  if (tg > 0) parts.push("tg " + tg.toFixed(1))
+  if (pp > 0) parts.push("pp " + pp.toFixed(1))
+  if (parts.length === 0) return s.ppActive ? "pp" + (pct >= 0 ? " " + pct.toFixed(0) + "%" : "…") : ""
+  return parts.join(" · ") + " t/s" + (s.ppActive && pct >= 0 ? " · " + pct.toFixed(0) + "%" : "")
 }
 
 /** How many instances are up, for the "2/3 running" summary. */
@@ -464,6 +486,7 @@ if (typeof module !== "undefined") {
     engineName: engineName,
     placement: placement,
     formatMem: formatMem,
-    facts: facts
+    facts: facts,
+    rateLine: rateLine
   }
 }

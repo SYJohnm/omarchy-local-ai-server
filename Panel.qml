@@ -2256,7 +2256,10 @@ Panel {
     readonly property real rate: Number(sheet.snap.tokensPerSec) || 0
     property real lastRate: 0
     onRateChanged: if (sheet.rate > 0) sheet.lastRate = sheet.rate
-    onUpChanged: if (!sheet.up) sheet.lastRate = 0
+    readonly property real promptRate: Number(sheet.snap.ppTokensPerSec) || 0
+    property real lastPrompt: 0
+    onPromptRateChanged: if (sheet.promptRate > 0) sheet.lastPrompt = sheet.promptRate
+    onUpChanged: if (!sheet.up) { sheet.lastRate = 0; sheet.lastPrompt = 0 }
     default property alias extras: sheetExtras.data
 
     readonly property color ink: root.bar.foreground
@@ -2306,7 +2309,7 @@ Panel {
       }
 
       Repeater {
-        model: Instances.facts(sheet.snap, sheet.stat, sheet.lastRate, root.host)
+        model: Instances.facts(sheet.snap, sheet.stat, sheet.lastRate, root.host, sheet.lastPrompt)
         delegate: ColumnLayout {
           id: factRow
           required property var modelData
@@ -7244,7 +7247,7 @@ Panel {
     property bool keep: false
     onHotChanged: { if (briefPopup.hot) { briefGrace.stop(); briefPopup.keep = true } else briefGrace.restart() }
     open: briefPopup.keep && !panel.open
-    contentWidth: briefPopup.fittedContentWidth(Style.space(260))
+    contentWidth: briefPopup.fittedContentWidth(Style.space(320))
     contentHeight: briefPopup.fittedContentHeight(briefLayout.implicitHeight + Style.space(16))
 
     ColumnLayout {
@@ -7262,7 +7265,8 @@ Panel {
           id: briefRow
           required property var modelData
           required property int index
-          readonly property real rate: Number(briefRow.modelData.tokensPerSec) || 0
+          // Its own generation (tg) and prompt (pp) rates, not the first server's.
+          readonly property string rates: Instances.rateLine(briefRow.modelData)
           readonly property bool up: !!briefRow.modelData.running
           Layout.fillWidth: true
           spacing: 0
@@ -7286,115 +7290,31 @@ Panel {
             PanelText {
               text: ":" + briefRow.modelData.port + " · " +
                     (briefRow.modelData.starting ? "starting"
-                     : !briefRow.up ? "off"
-                     : briefRow.rate > 0 ? briefRow.rate.toFixed(1) + " t/s" : "up")
-              color: briefRow.rate > 0 ? Commons.Color.accent : root.bar.foreground
+                     : !briefRow.up ? "off" : "up")
+              color: root.bar.foreground
               opacity: briefRow.up ? 0.85 : 0.45
               font.pixelSize: root.fontSizeSmall
               font.features: root.tabularFigures
             }
           }
-          WordText {
+          RowLayout {
             Layout.fillWidth: true
             Layout.leftMargin: Style.space(14)
-            full: briefRow.modelData.model ? Model.shortName(briefRow.modelData.model)
-                                           : (briefRow.up ? "none loaded" : "no model")
-            room: briefLayout.width - Style.space(14)
-            font.pixelSize: root.fontSizeSmall
-            opacity: 0.7
-          }
-        }
-      }
-
-      // Generation & Prompt speeds
-      ColumnLayout {
-        Layout.fillWidth: true
-        spacing: Style.space(4)
-        visible: root.running
-
-        RowLayout {
-          Layout.fillWidth: true
-          spacing: Style.space(12)
-
-          ColumnLayout {
-            spacing: Style.space(1)
-            PanelText {
-              text: "Generation"
+            spacing: Style.space(6)
+            WordText {
+              full: briefRow.modelData.model ? Model.shortName(briefRow.modelData.model)
+                                             : (briefRow.up ? "none loaded" : "no model")
+              room: briefLayout.width * 0.52
               font.pixelSize: root.fontSizeSmall
-              opacity: 0.6
+              opacity: 0.7
             }
+            Item { Layout.fillWidth: true }
             PanelText {
-              text: root.tokensPerSec > 0 ? root.tokensPerSec.toFixed(1) + " tk/s" : "idle"
-              color: root.tokensPerSec > 0 ? Commons.Color.accent : root.bar.foreground
-              font.features: root.tabularFigures
-              font.bold: root.tokensPerSec > 0
-            }
-          }
-
-          Item { Layout.fillWidth: true }
-
-          ColumnLayout {
-            spacing: Style.space(1)
-            PanelText {
-              Layout.alignment: Qt.AlignRight
-              text: "Prompt eval"
+              text: briefRow.up ? (briefRow.rates !== "" ? briefRow.rates : "idle") : ""
+              color: briefRow.rates !== "" ? Commons.Color.accent : root.bar.foreground
+              opacity: briefRow.rates !== "" ? 1.0 : 0.45
               font.pixelSize: root.fontSizeSmall
-              opacity: 0.6
-            }
-            PanelText {
-              Layout.alignment: Qt.AlignRight
-              // The rate and how far along it is are two different facts; this
-              // used to drop one to show the other, so during ingestion the
-              // speed vanished and afterwards the progress did. The rate lives
-              // here, the progress in the bar below.
-              text: root.ppTokensPerSec > 0
-                ? root.ppTokensPerSec.toFixed(1) + " tk/s"
-                : (root.ppActive ? "evaluating…" : "idle")
-              color: (root.ppActive || root.ppTokensPerSec > 0) ? Commons.Color.accent : root.bar.foreground
               font.features: root.tabularFigures
-              font.bold: root.ppActive || root.ppTokensPerSec > 0
-            }
-          }
-        }
-
-        // Prompt ingestion is the one wait long enough to want a progress read
-        // at a glance, and a number says far less than a bar filling.
-        Item {
-          Layout.fillWidth: true
-          implicitHeight: Style.space(10)
-          visible: root.ppActive
-
-          PanelText {
-            id: ppPctLabel
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            text: root.ppPercent < 0 ? "…" : root.ppPercent.toFixed(0) + "%"
-            color: Commons.Color.accent
-            font.pixelSize: root.fontSizeSmall
-            font.features: root.tabularFigures
-            font.bold: true
-          }
-
-          Rectangle {
-            anchors.left: parent.left
-            anchors.right: ppPctLabel.left
-            anchors.rightMargin: Style.space(6)
-            anchors.verticalCenter: parent.verticalCenter
-            height: Style.space(4)
-            radius: height / 2
-            color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g,
-                           root.bar.foreground.b, 0.15)
-
-            Rectangle {
-              anchors.left: parent.left
-              anchors.top: parent.top
-              anchors.bottom: parent.bottom
-              width: parent.width * Math.max(0, Math.min(1, root.ppPercent / 100))
-              radius: parent.radius
-              color: Commons.Color.accent
-              Behavior on width {
-                NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
-              }
             }
           }
         }
@@ -7404,7 +7324,7 @@ Panel {
       PanelText {
         Layout.fillWidth: true
         visible: root.running && root.rateHistory.length > 1
-        text: "Recent generation"
+        text: "Recent generation · " + root.backendSpec.label
         font.pixelSize: root.fontSizeSmall
         opacity: 0.6
       }
