@@ -347,6 +347,11 @@ test("a server's sheet is filled from what its process measures", () => {
     { label: "Context", detail: "65,536 tokens" },
     { label: "Speed", detail: "last 12.3 t/s" }
   ])
+  // Paged out by the kernel: said on its own line, an eighth column.
+  const swapped = Instances.parseStats("8082\t7\tllama-server\t11168\t0\t8192\t1100000000\t986000\n")["8082"]
+  assert.deepStrictEqual(
+    Instances.facts({ port: 8082, running: true }, swapped, 0, "h").filter(r => r.label === "Swapped out"),
+    [{ label: "Swapped out", detail: "963 MB" }])
   // Stopped: only what the settings know.
   assert.deepStrictEqual(Instances.facts({ port: 8082, build: "b12602" }, stats["8082"], 5),
     [{ label: "Address", detail: "8082" }, { label: "Build", detail: "b12602" }])

@@ -91,12 +91,6 @@ Panel {
   // This is what the bar's minimum-width floor was working around.
   readonly property var tabularFigures: ({ "tnum": 1 })
 
-  // The dotted leader that carries every label to its value. The plugin's own
-  // device, and the one thing in the bar that looks like this -- so it lives
-  // in one place rather than as a 100-character literal repeated 33 times.
-  readonly property string leaderDots:
-    "...................................................................................................."
-
   // ---- Configuration (manifest settings) ----
 
   property string backend: setting("backend", "llamacpp")
@@ -1352,6 +1346,11 @@ Panel {
     { field: "threads",     label: "Threads",     top: 512,     tip: "CPU threads; 0 lets the engine decide" },
     { field: "batchSize",   label: "Batch",       top: 65536,   tip: "Prompt batch size; 0 is the engine's default" },
     { field: "parallel",    label: "Slots (-np)", top: 64,      tip: "Requests served at once; empty is the engine's default" },
+    { field: "ubatchSize",  label: "Ubatch",      top: 65536,   tip: "Physical batch size; 0 is the engine's default" },
+    { field: "cacheTypeK",  label: "KV cache K",  top: 0, choices: "cache", tip: "Quantization of the K cache; click for the next type" },
+    { field: "cacheTypeV",  label: "KV cache V",  top: 0, choices: "cache", tip: "Quantization of the V cache; click for the next type" },
+    { field: "flashAttn",   label: "Flash attn",  top: 0, choices: "flash", tip: "auto, on or off; click for the next one" },
+    { field: "temperature", label: "Temperature", top: 0,       tip: "Default sampling temperature; empty leaves it to the engine" },
     { field: "modelAlias",  label: "Model alias", top: 0,       tip: "The name clients ask for" },
     { field: "extraArgs",   label: "Extra args",  top: 0,       tip: "Arguments added to the launch line as written" },
     { field: "extraEnv",    label: "Environment", top: 0,       tip: "NAME=value pairs for the server process; CUDA_VISIBLE_DEVICES=-1 hides the GPU, so a CPU-only model holds no VRAM at all" }
@@ -2452,6 +2451,39 @@ Panel {
     PanelToolTip { visible: itabHover.hovered && itab.tooltip !== ""; text: itab.tooltip }
   }
 
+  // What carries a label to its value: nothing between them, and a rule under
+  // the whole row, as on ruled paper. It sits in the row's layout, so the rule
+  // is drawn across that layout from here rather than added to every row.
+  component Leader: Item {
+    id: leader
+    Layout.fillWidth: true
+    Rectangle {
+      x: -leader.x
+      y: (leader.parent ? leader.parent.height : 0) - leader.y
+      width: leader.parent ? leader.parent.width : 0
+      height: 1
+      color: Qt.alpha(root.bar.foreground, 0.1)
+    }
+  }
+
+  // The mark that takes a row off the page: a small paper key, faint until
+  // the row is under the pointer (each row sets colour and opacity itself).
+  component RemoveKey: PanelText {
+    id: rkey
+    text: root.icons.remove
+    Layout.leftMargin: Style.space(6)
+    leftPadding: Style.space(4)
+    rightPadding: Style.space(4)
+    Rectangle {
+      z: -1
+      anchors.fill: parent
+      radius: Style.space(3)
+      color: Qt.alpha(root.bar.foreground, 0.12)
+      border.width: 1
+      border.color: Qt.alpha(root.bar.foreground, 0.4)
+    }
+  }
+
   component ValueRow: Rectangle {
     id: vrow
     property string label: ""
@@ -2464,6 +2496,8 @@ Panel {
     // lose the one thing the user came to read.
     property bool editable: true
     property string tooltip: ""
+    // A value with a fixed set: a click commits the next one, nothing to type.
+    property var choices: []
     signal committed(string text)
 
     Layout.fillWidth: true
@@ -2485,12 +2519,7 @@ Panel {
         text: vrow.label
         opacity: 0.85
       }
-      PanelText {
-        Layout.fillWidth: true
-        text: root.leaderDots
-        opacity: 0.15
-        elide: Text.ElideRight
-      }
+      Leader {}
       WordText {
         full: vrow.value !== "" ? vrow.value : vrow.hint
         opacity: vrow.value !== "" ? 0.45 : 0.25
@@ -2537,6 +2566,10 @@ Panel {
       anchors.fill: parent
       enabled: !vrow.editing && vrow.editable
       onClicked: {
+        if (vrow.choices.length > 0) {
+          vrow.committed(vrow.choices[(vrow.choices.indexOf(vrow.value) + 1) % vrow.choices.length])
+          return
+        }
         vrowField.text = vrow.value
         vrow.editing = true
         vrowField.forceActiveFocus()
@@ -2660,12 +2693,7 @@ Panel {
         opacity: 0.85
       }
 
-      PanelText {
-        Layout.fillWidth: true
-        text: root.leaderDots
-        opacity: 0.15
-        elide: Text.ElideRight
-      }
+      Leader {}
 
       PanelText {
         Layout.fillWidth: true
@@ -3897,6 +3925,7 @@ Panel {
       root.open()
     }
     function settings(): void { root.openSettings(); root.open() }
+    function log(): void { root.showingSettings = false; root.showingLogs = true; root.open() }
     // The Tuning page on one instance's profile.
     function tune(index: int): void { root.tuningTarget = Math.max(0, index); page("Tuning") }
     function setup(): void { root.startSetup(); root.open() }
@@ -7214,81 +7243,36 @@ Panel {
         }
       }
 
-      // Active model and alias
-      RowLayout {
-        Layout.fillWidth: true
-        spacing: Style.space(4)
-
-        PanelText {
-          // The card reports what the server is doing, so while it is up the
-          // label has to be about what is loaded. Stopped, naming the model
-          // that Start would load is useful -- as long as it does not claim
-          // to be loaded already.
-          text: root.running ? "Model:" : "Will load:"
-          font.pixelSize: root.fontSizeSmall
-          opacity: 0.6
-        }
-
-        PanelText {
+      // One ruled line a server: what it serves, its port, its state. The
+      // card used to describe the first server only.
+      Repeater {
+        model: root.allStates
+        delegate: RowLayout {
+          id: briefRow
+          required property var modelData
+          readonly property real rate: Number(briefRow.modelData.tokensPerSec) || 0
           Layout.fillWidth: true
-          // It used to fall back to the model that would be launched whenever
-          // none was loaded, which in router mode is always: the router loads
-          // per request, so a running router with an empty slot was reported
-          // as serving whichever model the Model page happened to have
-          // selected.
-          text: {
-            var source = root.running ? root.runningModel : root.launchModel
-            var m = source ? Model.baseName(source) : ""
-            if (m === "")
-              return root.running
-                ? (root.routerMode ? "none loaded yet" : "none loaded")
-                : "None"
-            var al = String(root.modelAlias).trim() || ModelsIni.deriveDefaultAlias(m)
-            return al || m
+          implicitHeight: root.rowHeight
+          spacing: Style.space(6)
+
+          WordText {
+            full: briefRow.modelData.model ? Model.shortName(briefRow.modelData.model)
+                                           : (briefRow.modelData.running ? "none loaded" : "no model")
+            room: briefLayout.width * 0.68
+            font.pixelSize: root.fontSizeSmall
+            font.bold: true
           }
-          font.pixelSize: root.fontSizeSmall
-          font.bold: true
-          elide: Text.ElideRight
-        }
-      }
-
-      // Endpoint (host:port)
-      RowLayout {
-        Layout.fillWidth: true
-        spacing: Style.space(4)
-
-        PanelText {
-          text: "Endpoint:"
-          font.pixelSize: root.fontSizeSmall
-          opacity: 0.6
-        }
-
-        PanelText {
-          Layout.fillWidth: true
-          text: root.host + ":" + root.port
-          font.pixelSize: root.fontSizeSmall
-          opacity: 0.85
-        }
-      }
-
-      // Build info
-      RowLayout {
-        Layout.fillWidth: true
-        visible: root.backend === "llamacpp" && root.resolvedBuild !== null
-        spacing: Style.space(4)
-
-        PanelText {
-          text: "Fork:"
-          font.pixelSize: root.fontSizeSmall
-          opacity: 0.6
-        }
-
-        PanelText {
-          Layout.fillWidth: true
-          text: root.resolvedBuild ? Backends.buildLabel(root.resolvedBuild) : ""
-          font.pixelSize: root.fontSizeSmall
-          elide: Text.ElideRight
-          opacity: 0.85
+          Leader {}
+          PanelText {
+            text: ":" + briefRow.modelData.port + " · " +
+                  (briefRow.modelData.starting ? "starting"
+                   : !briefRow.modelData.running ? "off"
+                   : briefRow.rate > 0 ? briefRow.rate.toFixed(1) + " t/s" : "up")
+            color: briefRow.rate > 0 ? Commons.Color.accent : root.bar.foreground
+            opacity: briefRow.modelData.running ? 0.85 : 0.45
+            font.pixelSize: root.fontSizeSmall
+            font.features: root.tabularFigures
+          }
         }
       }
 
@@ -7622,12 +7606,7 @@ Panel {
               font.pixelSize: root.fontSizeSubtitle
             }
 
-            PanelText {
-              Layout.fillWidth: true
-              text: root.leaderDots
-              opacity: 0.15
-              elide: Text.ElideRight
-            }
+            Leader {}
 
             PanelText {
               text: root.backendSpec.label
@@ -7655,12 +7634,7 @@ Panel {
                 text: "Backend"
                 opacity: 0.85
               }
-              PanelText {
-                Layout.fillWidth: true
-                text: root.leaderDots
-                opacity: 0.15
-                elide: Text.ElideRight
-              }
+              Leader {}
               PanelText {
                 text: root.backendSpec.label
                 opacity: 0.85
@@ -7707,12 +7681,7 @@ Panel {
                   text: "Server"
                   opacity: 0.8
                 }
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
+                Leader {}
                 PanelText {
                   text: root.backendSpec.label
                   opacity: (root.running || root.starting) ? 0.45 : 0.85
@@ -7815,12 +7784,7 @@ Panel {
                   text: "Binary"
                   opacity: 0.8
                 }
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
+                Leader {}
                 WordText {
                   path: true
                   room: settingsBinaryRow.width * 0.55
@@ -7905,12 +7869,7 @@ Panel {
                   opacity: 0.85
                 }
 
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
+                Leader {}
 
                 PanelText {
                   text: root.host + ":" + root.port
@@ -8018,12 +7977,7 @@ Panel {
                   text: "Keep prompt cache"
                   opacity: 0.85
                 }
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
+                Leader {}
                 PanelText {
                   text: root.kvPersistence ? "on" : "off"
                   opacity: root.kvPersistence ? 0.85 : 0.45
@@ -8061,12 +8015,7 @@ Panel {
                   text: "Start on login"
                   opacity: 0.85
                 }
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
+                Leader {}
                 PanelText {
                   text: root.startOnLogin ? "on" : "off"
                   opacity: root.startOnLogin ? 0.85 : 0.45
@@ -8155,12 +8104,7 @@ Panel {
                 text: "Model folders"
                 opacity: 0.85
               }
-              PanelText {
-                Layout.fillWidth: true
-                text: root.leaderDots
-                opacity: 0.15
-                elide: Text.ElideRight
-              }
+              Leader {}
               WordText {
                 path: true
                 full: root.configuredModelsDir !== ""
@@ -8274,8 +8218,7 @@ Panel {
                     opacity: 0.42
                     font.pixelSize: root.fontSizeSmall
                   }
-                  PanelText {
-                    text: root.icons.remove
+                  RemoveKey {
                     visible: root.extraModelDirs.indexOf(modelData) !== -1
                     opacity: 0.45
                     font.pixelSize: root.fontSizeSmall
@@ -8317,12 +8260,7 @@ Panel {
                   text: "Add folder"
                   opacity: 0.8
                 }
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
+                Leader {}
                 PanelText {
                   text: "click to add"
                   opacity: 0.42
@@ -8386,12 +8324,7 @@ Panel {
                 text: "Builds"
                 opacity: 0.85
               }
-              PanelText {
-                Layout.fillWidth: true
-                text: root.leaderDots
-                opacity: 0.15
-                elide: Text.ElideRight
-              }
+              Leader {}
               PanelText {
                 text: root.llamaBuilds.length + " found"
                 opacity: 0.45
@@ -8503,8 +8436,7 @@ Panel {
                     opacity: 0.75
                     font.pixelSize: root.fontSizeSmall
                   }
-                  PanelText {
-                    text: root.icons.remove
+                  RemoveKey {
                     visible: root.extraBuildPaths.indexOf(modelData.path) !== -1
                       || (root.altBinary !== "" && root.expandPath(root.altBinary) === modelData.path)
                       || root.approvedBuilds.indexOf(modelData.path) !== -1
@@ -8564,12 +8496,7 @@ Panel {
                   text: "Add fork"
                   opacity: 0.8
                 }
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
+                Leader {}
                 PanelText {
                   text: "click to add"
                   opacity: 0.42
@@ -8639,12 +8566,7 @@ Panel {
                 text: "Prompt cache"
                 opacity: 0.85
               }
-              PanelText {
-                Layout.fillWidth: true
-                text: root.leaderDots
-                opacity: 0.15
-                elide: Text.ElideRight
-              }
+              Leader {}
               PanelText {
                 text: root.slotCacheProbed ? Model.formatBytes(root.slotCacheBytes) : "…"
                 opacity: 0.65
@@ -9064,12 +8986,7 @@ Panel {
                   opacity: 0.85
                 }
 
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
+                Leader {}
 
                 WordText {
                   room: modelRow.width * 0.72
@@ -9132,12 +9049,7 @@ Panel {
                     opacity: 0.7
                   }
 
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
 
                   TextField {
                     id: modelFilterField
@@ -9407,6 +9319,8 @@ Panel {
                   }
                   IntValidator { id: tuneRowInt; bottom: -1; top: tuneRow.modelData.top }
                   inputValidator: tuneRow.modelData.top > 0 ? tuneRowInt : null
+                  choices: tuneRow.modelData.choices === "cache" ? Backends.cacheTypesFor(root.tuneBackend)
+                         : (tuneRow.modelData.choices === "flash" ? root.flashAttnValues : [])
                   onCommitted: function(committedText) {
                     root.setTuneField(tuneRow.modelData.field, String(committedText).trim())
                   }
@@ -9480,33 +9394,12 @@ Panel {
 
               Repeater {
                 model: root.tuningPageLabels
-
-                Rectangle {
+                delegate: IndexTab {
                   required property int index
                   required property var modelData
-
-                  implicitWidth: pageNumber.implicitWidth + Style.space(12)
-                  implicitHeight: root.rowHeight
-                  radius: root.radiusControl
-                  color: pageHover.hovered
-                    ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08)
-                    : "transparent"
-
-                  PanelText {
-                    id: pageNumber
-                    anchors.centerIn: parent
-                    text: modelData
-                    color: index === root.effectiveTuningPage ? Commons.Color.accent : root.bar.foreground
-                    opacity: index === root.effectiveTuningPage ? 1.0 : 0.55
-                    font.bold: index === root.effectiveTuningPage
-                  }
-
-                  HoverHandler { id: pageHover; cursorShape: Qt.PointingHandCursor }
-                  MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.tuningPage = index
-                  }
+                  text: modelData
+                  current: index === root.effectiveTuningPage
+                  onClicked: root.tuningPage = index
                 }
               }
 
@@ -9521,45 +9414,17 @@ Panel {
             // arranged to avoid, in the one control that most needs the room.
             // A row rather than a button: the picker is one more thing on the
             // page, and a bordered box here was the heaviest thing on it.
-            Rectangle {
-              Layout.fillWidth: true
-              implicitHeight: root.rowHeight
-              radius: root.radiusControl
+            PaperButton {
               visible: !addParamOpen
-              color: addHover.hovered && root.addableCount > 0
-                ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
-                : "transparent"
-
-              RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: Style.space(4)
-                anchors.rightMargin: Style.space(4)
-
-                PanelText {
-                  // "Reading parameters…" only while there is nothing to
-                  // offer: a removed row can be restored without any
-                  // catalogue at all, and a refresh in the background should
-                  // not disable the row.
-                  text: root.catalogueLoading && root.addableCount === 0
-                    ? "Reading parameters…"
-                    : "+  Add parameter" + (root.addableCount > 0 ? "  (" + root.addableCount + ")" : "")
-                  color: root.addableCount > 0 ? Commons.Color.accent : root.bar.foreground
-                  opacity: root.addableCount > 0 ? 1.0 : 0.45
-                }
-
-                Item { Layout.fillWidth: true }
-              }
-
-              HoverHandler {
-                id: addHover
-                cursorShape: root.addableCount > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
-              }
-              MouseArea {
-                anchors.fill: parent
-                enabled: root.addableCount > 0
-                cursorShape: Qt.PointingHandCursor
-                onClicked: addParamOpen = true
-              }
+              small: true
+              // "Reading parameters…" only while there is nothing to offer: a
+              // removed row can be restored without any catalogue at all, and
+              // a refresh in the background should not disable the key.
+              text: root.catalogueLoading && root.addableCount === 0
+                ? "Reading parameters…"
+                : "+ Add parameter" + (root.addableCount > 0 ? " (" + root.addableCount + ")" : "")
+              able: root.addableCount > 0
+              onClicked: addParamOpen = true
             }
 
             // Replaces the button in place while choosing, so the rows below
@@ -9604,7 +9469,7 @@ Panel {
             }
 
             // One row per built-in flag, in the same shape as the endpoint:
-            // label, dotted leader, value, and a remove icon that takes the row off the
+            // label, value, and a remove key that takes the row off the
             // page. The value is the thing to click -- a number opens an inline
             // field, an enum opens a list -- so the page reads as a list of
             // settings rather than a form of boxes.
@@ -9634,19 +9499,12 @@ Panel {
                     text: "KV cache k/v"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.cacheTypeK + " / " + root.cacheTypeV
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: cacheHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: cacheHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -9734,19 +9592,12 @@ Panel {
                     text: "Flash attn"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.flashAttn
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: flashHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: flashHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -9812,19 +9663,12 @@ Panel {
                     text: "GPU layers"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.gpuLayers
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: nglHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: nglHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -9900,20 +9744,13 @@ Panel {
                     text: "MoE on CPU"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.cpuMoe ? "all" : (root.nCpuMoe !== "" ? root.nCpuMoe : "off")
                     color: root.cpuMoe ? Commons.Color.accent : root.bar.foreground
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: moeHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: moeHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10010,19 +9847,12 @@ Panel {
                     text: "Context"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.contextSize !== "" ? root.contextSize : "0"
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: ctxHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: ctxHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10108,19 +9938,12 @@ Panel {
                     text: "Threads"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.threads !== "" ? root.threads : "auto"
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: threadsHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: threadsHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10204,20 +10027,13 @@ Panel {
                     text: "Batch / ubatch"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: (root.batchSize !== "" ? root.batchSize : "auto") + " / " +
                           (root.ubatchSize !== "" ? root.ubatchSize : "auto")
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: batchHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: batchHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10307,19 +10123,12 @@ Panel {
                     text: "Slots (-np)"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.parallel !== "" ? root.parallel : "auto"
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: parallelHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: parallelHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10404,19 +10213,12 @@ Panel {
                     text: "Reasoning trace"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.reasoningPreserve
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: reasoningHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: reasoningHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10480,19 +10282,12 @@ Panel {
                     text: "Speculative"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.specType
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: specHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: specHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10574,19 +10369,12 @@ Panel {
                     text: "Vision projector"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.mmprojMode + (root.mmprojActive ? " · offload " + root.mmprojOffload : "")
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: visionHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: visionHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10693,19 +10481,12 @@ Panel {
                     text: "Paste args"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.extraArgs !== "" ? "..." : "—"
                     opacity: 0.5
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: extraHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: extraHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10803,12 +10584,7 @@ Panel {
                     text: "Environment"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     Layout.maximumWidth: envRow.width * 0.5
                     text: {
@@ -10825,9 +10601,7 @@ Panel {
                     opacity: 0.5
                     font.pixelSize: root.iconSize
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: envHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: envHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -10946,9 +10720,7 @@ Panel {
                                 font.pixelSize: root.fontSize
                                 onTextEdited: { envPopup.draft[index].value = text; envPopup.dirty = true }
                               }
-                              PanelText {
-                                text: root.icons.remove
-                                Layout.leftMargin: Style.space(8)
+                              RemoveKey {
                                 color: envVarHover.hovered ? Commons.Color.urgent : root.bar.foreground
                                 opacity: envVarHover.hovered ? 0.8 : 0.3
                                 font.pixelSize: root.iconSize
@@ -11045,19 +10817,14 @@ Panel {
                     text: "Model alias"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
-                  PanelText {
-                    text: root.modelAlias !== "" ? root.modelAlias : (ModelsIni.deriveDefaultAlias(root.currentModel()) || "auto")
+                  Leader {}
+                  WordText {
+                    full: root.modelAlias !== "" ? root.modelAlias : (ModelsIni.deriveDefaultAlias(root.currentModel()) || "auto")
                     opacity: root.modelAlias !== "" ? 0.85 : 0.45
+                    room: modelAliasRow.width * 0.55
+                    Layout.maximumWidth: room
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: modelAliasHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: modelAliasHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -11135,19 +10902,12 @@ Panel {
                     text: "System One context"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.systemoneCtx !== "" ? root.systemoneCtx : "0"
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: systemoneCtxHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: systemoneCtxHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -11233,19 +10993,12 @@ Panel {
                     text: "Expert RAM (MB)"
                     opacity: 0.85
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: root.expertRam !== "" ? root.expertRam : "engine default"
                     opacity: 0.85
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: expertRamHoverArea.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: expertRamHoverArea.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -11337,12 +11090,7 @@ Panel {
                     opacity: 0.85
                     elide: Text.ElideRight
                   }
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
+                  Leader {}
                   PanelText {
                     text: customRow.ptype === "bool"
                       ? (modelData.value === "true" ? "on" : "off")
@@ -11351,9 +11099,7 @@ Panel {
                     elide: Text.ElideRight
                     Layout.maximumWidth: Style.space(140)
                   }
-                  PanelText {
-                    text: root.icons.remove
-                    Layout.leftMargin: Style.space(8)
+                  RemoveKey {
                     color: customHover.containsMouse ? Commons.Color.urgent : root.bar.foreground
                     opacity: customHover.containsMouse ? 0.8 : 0.3
                     font.pixelSize: root.iconSize
@@ -11713,12 +11459,7 @@ Panel {
               onClicked: root.cycleLogSource()
             }
 
-            PanelText {
-              Layout.fillWidth: true
-              text: root.leaderDots
-              opacity: 0.15
-              elide: Text.ElideRight
-            }
+            Leader {}
 
             PanelText {
               text: logView.stickToBottom ? "live" : "paused"
@@ -11734,11 +11475,12 @@ Panel {
             }
           }
 
-          Rectangle {
+          Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            radius: root.radiusSurface
-            color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.035)
+            Layout.rightMargin: logPaper.lift
+            Layout.bottomMargin: logPaper.lift
+            Paper { id: logPaper }
 
             ListView {
               id: logView
@@ -11763,7 +11505,7 @@ Panel {
                 text: line
                 color: root.bar.foreground
                 opacity: 0.8
-                wrapMode: Text.WrapAnywhere
+                wrapMode: Text.Wrap
                 font.family: root.bar.fontFamily
                 font.pixelSize: root.fontSize
               }

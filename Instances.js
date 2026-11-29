@@ -339,10 +339,11 @@ var STATS_SCRIPT =
   '  [ -n "$pid" ] || continue\n' +
   '  exe=$(basename "$(readlink /proc/$pid/exe 2>/dev/null)")\n' +
   '  rss=$(awk \'/^VmRSS:/{print $2}\' /proc/$pid/status 2>/dev/null)\n' +
+  '  swap=$(awk \'/^VmSwap:/{print $2}\' /proc/$pid/status 2>/dev/null)\n' +
   '  vram=-1; [ $has = 1 ] && vram=$(printf "%s\\n" "$gpu" | awk -F", *" -v p=$pid \'$1==p{s+=$2} END{print s+0}\')\n' +
   '  ctx=$(curl -s -m 1 "http://$host:$port/props" 2>/dev/null | grep -o \'"n_ctx":[0-9]*\' | head -n1 | cut -d: -f2)\n' +
   '  size=$(stat -Lc %s -- "$model" 2>/dev/null)\n' +
-  '  printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$port" "$pid" "${exe:-?}" "${rss:-0}" "$vram" "${ctx:-0}" "${size:-0}"\n' +
+  '  printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$port" "$pid" "${exe:-?}" "${rss:-0}" "$vram" "${ctx:-0}" "${size:-0}" "${swap:-0}"\n' +
   'done\n'
 
 /** STATS_SCRIPT's output as a map: port -> what that server measures. */
@@ -358,7 +359,8 @@ function parseStats(text) {
       rssMb: (parseInt(f[3], 10) || 0) / 1024,
       vramMb: parseInt(f[4], 10),
       ctx: parseInt(f[5], 10) || 0,
-      fileBytes: Number(f[6]) || 0
+      fileBytes: Number(f[6]) || 0,
+      swapMb: (parseInt(f[7], 10) || 0) / 1024
     }
   }
   return out
@@ -418,6 +420,9 @@ function facts(inst, stat, lastRate, host) {
     if (stat.vramMb > 0) mem.push(formatMem(stat.vramMb) + " VRAM")
     if (stat.rssMb > 0) mem.push(formatMem(stat.rssMb) + " RAM")
     if (mem.length) rows.push({ label: "Memory", detail: mem.join(" · ") })
+    // An idle server the kernel has paged out answers slowly the first time:
+    // its small RAM figure would otherwise read as "this model is tiny".
+    if (stat.swapMb >= 64) rows.push({ label: "Swapped out", detail: formatMem(stat.swapMb) })
     if (stat.ctx > 0)
       rows.push({ label: "Context", detail: String(stat.ctx).replace(/\B(?=(\d{3})+$)/g, ",") + " tokens" })
   }

@@ -543,6 +543,7 @@ prompt across restarts matters more than switching models without one.
 qs -p /usr/share/omarchy/shell ipc call local-ai-server status   # JSON: running, model, build, pp/tg
 qs -p /usr/share/omarchy/shell ipc call local-ai-server repair   # heal the relay unit/state
 qs -p /usr/share/omarchy/shell ipc call local-ai-server tune 1   # Tuning page on instance 1's profile
+qs -p /usr/share/omarchy/shell ipc call local-ai-server log      # the log view
 qs -p /usr/share/omarchy/shell ipc call local-ai-server start
 qs -p /usr/share/omarchy/shell ipc call local-ai-server stop
 qs -p /usr/share/omarchy/shell ipc call local-ai-server model /path/to/model.gguf
