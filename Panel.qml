@@ -7207,49 +7207,58 @@ Panel {
       spacing: Style.space(6)
       scale: button.pressScale
 
-      // The mark: one index card a server, in the order of the hover card.
-      // It is the status too, and it does not move: a card is hollow when its
-      // server is stopped, solid when it is up, in the warning colour while it
-      // starts and in the accent while it generates or reads a prompt.
-      Row {
+      // The mark: one index card, the same size whatever the number of
+      // servers (a card each grew with the count). The number on it is how
+      // many are up; a second sheet behind says there are several. It is the
+      // status too, and it does not move: hollow when nothing runs, solid when
+      // something does, in the warning colour while a server starts and in
+      // the accent while one generates or reads a prompt.
+      Item {
+        id: mark
         anchors.verticalCenter: parent.verticalCenter
-        spacing: Style.space(2)
+        readonly property int up: Instances.runningCount(root.allStates)
+        readonly property bool starting: root.allStates.some(function(s) { return !!s.starting })
+        readonly property bool busy: root.aggregateRate > 0 || root.leadingPrompt !== null
+        readonly property color ink: mark.starting ? Commons.Color.warning
+          : (mark.busy ? Commons.Color.accent : root.bar.foreground)
+        readonly property bool solid: mark.up > 0 || mark.starting
+        width: Style.space(17)
+        height: Style.space(16)
 
-        Repeater {
-          model: root.allStates
-          delegate: Item {
-            id: card
-            required property var modelData
-            readonly property bool up: !!card.modelData.running
-            readonly property bool busy: card.up &&
-              ((Number(card.modelData.tokensPerSec) || 0) > 0 || !!card.modelData.ppActive)
-            readonly property color ink: card.modelData.starting ? Commons.Color.warning
-              : (card.busy ? Commons.Color.accent : root.bar.foreground)
-            width: Style.space(7) + 1
-            height: Style.space(13) + 1
+        // The sheet behind, with the hard offset of the panel's shadows.
+        Rectangle {
+          visible: root.allStates.length > 1
+          x: Style.space(3); y: Style.space(5)
+          width: Style.space(14); height: Style.space(11)
+          radius: 1
+          color: "transparent"
+          border.width: 1
+          border.color: Qt.alpha(mark.ink, mark.solid ? 0.6 : 0.35)
+        }
+        // The index tab.
+        Rectangle {
+          width: Style.space(7); height: Style.space(4)
+          radius: 1
+          color: mark.solid ? mark.ink : Qt.alpha(mark.ink, 0.45)
+        }
+        Rectangle {
+          id: markSheet
+          y: Style.space(3)
+          width: Style.space(14); height: Style.space(11)
+          radius: 1
+          color: mark.solid ? mark.ink : Commons.Color.popups.background
+          border.width: 1
+          border.color: mark.solid ? mark.ink : Qt.alpha(mark.ink, 0.45)
 
-            // The hard shadow, as under every sheet of the panel.
-            Rectangle {
-              visible: card.up
-              x: 1; y: Style.space(3) + 1
-              width: Style.space(7); height: Style.space(10)
-              radius: 1
-              color: Qt.alpha("#000000", 0.5)
-            }
-            // The index tab.
-            Rectangle {
-              width: Style.space(4); height: Style.space(4)
-              radius: 1
-              color: card.up || card.modelData.starting ? card.ink : Qt.alpha(card.ink, 0.45)
-            }
-            Rectangle {
-              y: Style.space(3)
-              width: Style.space(7); height: Style.space(10)
-              radius: 1
-              color: card.up || card.modelData.starting ? card.ink : "transparent"
-              border.width: 1
-              border.color: card.up || card.modelData.starting ? card.ink : Qt.alpha(card.ink, 0.45)
-            }
+          Text {
+            anchors.centerIn: parent
+            visible: mark.up > 0
+            text: mark.up
+            textFormat: Text.PlainText
+            color: Commons.Color.popups.background
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.space(mark.up > 9 ? 8 : 10)
+            font.bold: true
           }
         }
       }
