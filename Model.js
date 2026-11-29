@@ -75,16 +75,20 @@ function parsePromptProgressLine(line) {
 //   "[14:34:48] prefill: 864.4 tok/s, 8192 tok"
 //   "[14:34:54] decode: 3.5 tok/s, 7 tok"
 //   "[14:34:55] done: key=open model=m prompt=21470 tok (9394 cached) -> 12 tok in 0.80 s, decode 15.0 tok/s, prefill 778.9 tok/s, ..."
-// How much of the prompt is cached is only said at the end, so a prefill line
-// gives a rate and no percentage.
-// Returns {kind: "request"} | {kind: "pp"|"tg", tps} | {kind: "done", tg, pp} or null.
+// "request" gives the prompt's length and each "prefill" the tokens read so
+// far, which is a percentage. How much of the prompt was already cached is
+// only said at the end, so that percentage is exact on a cold prompt (the
+// long wait it is there for) and reads low on a mostly cached one, which is
+// over in a second anyway.
+// Returns {kind: "request", total} | {kind: "pp"|"tg", tps, tokens} | {kind: "done", tg, pp} or null.
 function parseStrataLine(line) {
   var text = String(line || "")
-  var m = text.match(/\b(prefill|decode): ([\d.]+) tok\/s, \d+ tok\b/)
-  if (m) return { kind: m[1] === "prefill" ? "pp" : "tg", tps: parseFloat(m[2]) }
+  var m = text.match(/\b(prefill|decode): ([\d.]+) tok\/s, (\d+) tok\b/)
+  if (m) return { kind: m[1] === "prefill" ? "pp" : "tg", tps: parseFloat(m[2]), tokens: parseInt(m[3], 10) }
   m = text.match(/\bdone: .*\bdecode ([\d.]+) tok\/s, prefill ([\d.]+) tok\/s/)
   if (m) return { kind: "done", tg: parseFloat(m[1]), pp: parseFloat(m[2]) }
-  if (/\brequest: POST \S+ .*\bprompt=\d+ tok\b/.test(text)) return { kind: "request" }
+  m = text.match(/\brequest: POST \S+ .*\bprompt=(\d+) tok\b/)
+  if (m) return { kind: "request", total: parseInt(m[1], 10) }
   return null
 }
 

@@ -1866,6 +1866,8 @@ Panel {
   // this, but at ubatch 2048 a batch takes longer than the window, so the
   // bar fell back to a rateless poll percentage between log lines.
   property bool ppFromLog: false
+  // The length of the prompt a Strata engine is reading, from its "request" line.
+  property int strataPromptTotal: 0
   property var promptBatch: null
   // { task, total }: the token count of the prompt that request is reading.
   property var promptTotal: null
@@ -6491,9 +6493,14 @@ Panel {
     if (strata) {
       root.lastRateAtMs = Date.now()
       if (strata.kind === "request") {
-        root.ppActive = true; root.ppPercent = -1; root.ppTokensPerSec = 0; root.tokensPerSec = 0
+        root.strataPromptTotal = strata.total
+        root.ppActive = true; root.ppPercent = 0; root.ppTokensPerSec = 0; root.tokensPerSec = 0
       } else if (strata.kind === "pp") {
-        root.ppActive = true; root.ppPercent = -1; root.ppTokensPerSec = strata.tps
+        // Tokens read over the prompt's length: exact on a cold prompt, low
+        // on a cached one (the cached part is only told at the end).
+        root.ppActive = true
+        root.ppPercent = root.strataPromptTotal > 0 ? Math.min(99, strata.tokens / root.strataPromptTotal * 100) : -1
+        root.ppTokensPerSec = strata.tps
       } else {
         root.ppActive = false
         if (strata.kind === "done") root.ppTokensPerSec = strata.pp

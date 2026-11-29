@@ -953,9 +953,9 @@ test("tailPath keeps the end of a path, cut between folders", () => {
 test("RustingStrata's running commentary gives prompt and generation rates", () => {
   assert.deepStrictEqual(Model.parseStrataLine(
     "[14:34:38] request: POST /v1/chat/completions key=open model=m prompt=21470 tok stream=true tools=12"),
-    { kind: "request" })
-  assert.deepStrictEqual(Model.parseStrataLine("[14:34:48] prefill: 864.4 tok/s, 8192 tok"), { kind: "pp", tps: 864.4 })
-  assert.deepStrictEqual(Model.parseStrataLine("[14:34:54] decode: 3.5 tok/s, 7 tok"), { kind: "tg", tps: 3.5 })
+    { kind: "request", total: 21470 })
+  assert.deepStrictEqual(Model.parseStrataLine("[14:34:48] prefill: 864.4 tok/s, 8192 tok"), { kind: "pp", tps: 864.4, tokens: 8192 })
+  assert.deepStrictEqual(Model.parseStrataLine("[14:34:54] decode: 3.5 tok/s, 7 tok"), { kind: "tg", tps: 3.5, tokens: 7 })
   assert.deepStrictEqual(Model.parseStrataLine(
     "[14:34:55] done: key=open model=m prompt=21470 tok (9394 cached) -> 12 tok in 0.80 s, decode 15.0 tok/s, prefill 778.9 tok/s, expert hit rate 71.5%, finish=stop"),
     { kind: "done", tg: 15, pp: 778.9 })
