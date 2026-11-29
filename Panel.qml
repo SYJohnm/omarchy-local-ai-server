@@ -2484,6 +2484,37 @@ Panel {
     }
   }
 
+  // The scroll bar, drawn here rather than by the kit: a thin rail ruled like
+  // the rows, and a paper thumb with the same hard shadow as the buttons.
+  component PaperScroll: ScrollBar {
+    id: pscroll
+    policy: ScrollBar.AsNeeded
+    implicitWidth: Style.space(8)
+    padding: 0
+    background: Rectangle {
+      x: (pscroll.width - width) / 2
+      width: 1
+      color: Qt.alpha(root.bar.foreground, 0.15)
+    }
+    contentItem: Item {
+      implicitWidth: Style.space(6)
+      Rectangle {
+        x: 1; y: 1; width: parent.width - 1; height: parent.height - 1
+        radius: Style.space(2)
+        color: Qt.alpha("#000000", 0.45)
+      }
+      Rectangle {
+        width: parent.width - 1; height: parent.height - 1
+        radius: Style.space(2)
+        color: pscroll.pressed ? Commons.Color.accent
+          : Qt.tint(Commons.Color.popups.background,
+                    Qt.alpha(root.bar.foreground, pscroll.hovered ? 0.5 : 0.3))
+        border.width: 1
+        border.color: Qt.alpha(root.bar.foreground, 0.4)
+      }
+    }
+  }
+
   component ValueRow: Rectangle {
     id: vrow
     property string label: ""
@@ -7198,6 +7229,8 @@ Panel {
     }
   }
 
+  Timer { id: briefGrace; interval: 300; onTriggered: briefPopup.keep = false }
+
   // Graphical brief popup card on hover over the bar widget
   PopupCard {
     id: briefPopup
@@ -7205,7 +7238,12 @@ Panel {
     bar: root.bar
     owner: root
     triggerMode: "hover"
-    open: buttonHover.hovered && !panel.open
+    // Stays while the pointer is on the bar button or on the card itself; the
+    // grace covers the gap between the two.
+    readonly property bool hot: buttonHover.hovered || briefPopup.containsMouse
+    property bool keep: false
+    onHotChanged: { if (briefPopup.hot) { briefGrace.stop(); briefPopup.keep = true } else briefGrace.restart() }
+    open: briefPopup.keep && !panel.open
     contentWidth: briefPopup.fittedContentWidth(Style.space(260))
     contentHeight: briefPopup.fittedContentHeight(briefLayout.implicitHeight + Style.space(16))
 
@@ -8645,7 +8683,7 @@ Panel {
             contentWidth: width
             contentHeight: serverPage.implicitHeight
             boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: PaperScroll {}
             // Opens at the top: a position kept from last time hides the header.
             Connections {
               target: root
@@ -9068,11 +9106,12 @@ Panel {
                   contentWidth: width
                   contentHeight: modelColumn.implicitHeight
                   boundsBehavior: Flickable.StopAtBounds
-                  ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                  ScrollBar.vertical: PaperScroll {}
 
                   Column {
                     id: modelColumn
-                    width: modelFlick.width
+                    // Clear of the scroll bar, so a count never sits under it.
+                    width: modelFlick.width - Style.space(10)
                     spacing: 0
 
                     Repeater {
@@ -11484,7 +11523,7 @@ Panel {
                 font.pixelSize: root.fontSize
               }
 
-              ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+              ScrollBar.vertical: PaperScroll {}
 
               // Any user-driven movement decides the mode: released at the
               // bottom means follow, anywhere else means stay put. Covers wheel,
