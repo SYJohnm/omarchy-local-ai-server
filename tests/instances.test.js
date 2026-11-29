@@ -308,3 +308,20 @@ test("without a namer there is nothing to sweep rather than an exception", () =>
   assert.deepStrictEqual(Instances.staleUnits({ count: 1 }), [])
   assert.deepStrictEqual(Instances.staleUnits(), [])
 })
+
+// ---- extra instances beside a Strata engine ----
+
+test("beside RustingStrata the extra instances are llama.cpp servers", () => {
+  assert.strictEqual(Instances.supportsMultiple("rustingstrata", false), true)
+  assert.strictEqual(Instances.supportsMultiple("ollama", false), false)
+  const seen = []
+  const out = Instances.plan({
+    pluginId: "p", backendId: "rustingstrata", portBase: 8080, count: 2, reserved: [8081],
+    unitName: (id, backend, i) => { seen.push(backend); return id + "-" + backend + "-" + i },
+    procMarker: (id, backend, i) => id + "-" + backend + "-" + i + "-proc"
+  })
+  assert.strictEqual(out.length, 2)
+  assert.strictEqual(out[0].unitName, "p-rustingstrata-0")
+  assert.strictEqual(out[1].unitName, "p-llamacpp-1")
+  assert.strictEqual(out[1].port, 8082)        // 8081 is the decision model's
+})

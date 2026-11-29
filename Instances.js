@@ -48,7 +48,21 @@ function clampCount(value, backendId, routerMode) {
 }
 
 function supportsMultiple(backendId, routerMode) {
-  return String(backendId) === "llamacpp" && !routerMode
+  var id = String(backendId)
+  return (id === "llamacpp" && !routerMode) || STRATA.indexOf(id) !== -1
+}
+
+// The engines that serve one model from one process of their own. Beside one
+// of them the extra instances are llama.cpp servers: a small model for side
+// work (a sub-agent on the CPU) next to the big one the Strata engine carries.
+var STRATA = ["rustingstrata", "polystrata"]
+
+/**
+ * The backend an index runs on: the selected one for the first server, and
+ * llama.cpp for every extra instance whatever the first one is.
+ */
+function backendOf(backendId, index) {
+  return index > 0 ? "llamacpp" : String(backendId)
 }
 
 /**
@@ -121,8 +135,8 @@ function plan(input) {
     out.push({
       index: i,
       port: port,
-      unitName: unitName(cfg.pluginId, cfg.backendId, i),
-      procMarker: procMarker(cfg.pluginId, cfg.backendId, i),
+      unitName: unitName(cfg.pluginId, backendOf(cfg.backendId, i), i),
+      procMarker: procMarker(cfg.pluginId, backendOf(cfg.backendId, i), i),
       primary: i === 0
     })
   }
@@ -158,7 +172,7 @@ function staleUnits(input) {
   var max = isFinite(cfg.max) && cfg.max > 0 ? cfg.max : MAX_INSTANCES
   var out = []
   for (var i = Math.max(1, from); i < max; i++)
-    out.push(unitName(cfg.pluginId, cfg.backendId, i))
+    out.push(unitName(cfg.pluginId, backendOf(cfg.backendId, i), i))
   return out
 }
 
@@ -318,6 +332,7 @@ if (typeof module !== "undefined") {
     FAILURES_BEFORE_GONE: FAILURES_BEFORE_GONE,
     RATE_LINGER_MS: RATE_LINGER_MS,
     supportsMultiple: supportsMultiple,
+    backendOf: backendOf,
     clampCount: clampCount,
     portFor: portFor,
     plan: plan,

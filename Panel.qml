@@ -6052,7 +6052,8 @@ Panel {
     // launch / adopt / watch lifecycle underneath is shared.
     property string role: "chat"
     readonly property bool decision: inst.role === "decision"
-    readonly property string backendId: inst.decision ? "systemone" : root.backend
+    // An extra instance is a llama.cpp server whatever the first server runs on (Instances.backendOf).
+    readonly property string backendId: inst.decision ? "systemone" : Instances.backendOf(root.backend, inst.idx)
     // Where this runner publishes its state. A name rather than an index for
     // the companion: it is not one of the chat instances.
     readonly property string stateKey: inst.decision ? "decision" : String(inst.idx)
@@ -6093,7 +6094,7 @@ Panel {
     // chat side is in router mode: that independence is the point of it.
     readonly property bool launchable: inst.decision
       ? (inst.model !== "" && inst.binary !== "" && inst.port > 0 && root.hasSystemdRun)
-      : (root.backend === "llamacpp" && !root.routerMode &&
+      : (Instances.supportsMultiple(root.backend, root.routerMode) &&
          inst.model !== "" && inst.binary !== "" && inst.port > 0 && root.hasSystemdRun)
 
     property bool running: false
