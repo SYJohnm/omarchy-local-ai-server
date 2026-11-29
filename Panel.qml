@@ -7153,52 +7153,42 @@ Panel {
 
   // ---- Bar widget ----
 
-  implicitWidth: button.showingMetric
-    ? Math.max(button.implicitWidth, root.barMetricFloor)
-    : button.implicitWidth
+  implicitWidth: barRow.implicitWidth + Style.space(17)
   implicitHeight: button.implicitHeight
 
-  // A typical full-width live readout. The bar slot never shrinks below this
-  // while a metric is showing, so the digits ticking (9.8 → 127 t/s) stop
-  // reflowing the whole bar. It is a floor, not a cap: ingestion's longer
-  // reading grows the slot and gives the width back when it ends. Sized to
-  // the generation rate, which is what the bar shows most of the time -- at
-  // the ingestion width the usual reading floated in half a slot of nothing.
+  // A typical full-width live readout. The number's slot never shrinks below
+  // this while a metric is showing, so the digits ticking (9.8 → 127 t/s) stop
+  // reflowing the whole bar. It is a floor, not a cap.
   TextMetrics {
     id: barMetric
     font.family: root.bar.fontFamily
     font.pixelSize: Style.font.bodySmall
     text: "999 t/s"
   }
-  readonly property int barMetricFloor: Math.ceil(barMetric.advanceWidth) + Style.space(8)
 
   WidgetButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    readonly property string switchState: root.switchPhase
-    readonly property bool showingMetric: root.anyInstanceRunning && /\d/.test(text)
-    // One bar slot for however many servers are up: generation is summed,
+    // The kit's own label is off: the mark and the number are drawn below.
+    text: ""
+    hasVisualContent: true
+    labelVisible: false
+    // One number for however many servers are up: generation is summed,
     // because that is what the machine is producing, while ingestion is a
     // single-prompt event and the furthest-along prompt is reported instead.
-    text: Model.barSwitchText(
-      Model.barText(Model.BAR_ICON,
+    // No icon in it: the sheets beside it are the icon.
+    readonly property string metric: root.bar.vertical ? "" : Model.barSwitchText(
+      Model.barText("",
                     root.anyInstanceRunning, root.showMetric,
                     root.leadingPrompt !== null,
                     root.leadingPrompt !== null ? root.leadingPrompt.ppPercent : 0,
                     root.aggregateRate,
                     root.leadingPrompt !== null ? root.leadingPrompt.ppTokensPerSec
                                                 : root.ppTokensPerSec),
-      switchState, root.configChanged)
-    // Idle shows the glyph in the bar's icon slot, which WidgetButton sizes on
-    // its own; the stable width for a live readout is a floor applied to the
-    // widget's implicitWidth above, so a long reading is never clipped.
+      root.switchPhase, root.configChanged).trim()
     active: root.anyInstanceRunning || root.starting
-    // The live number already says the server is up; an accent colour on top
-    // would be the only coloured mark in the bar.
     useActiveColor: false
-    fontFamily: root.bar.fontFamily
-    fontSize: Style.font.bodySmall
     opacity: root.starting ? 0.6 : 1.0
     // Plain tooltipText is disabled so the rich graphical briefPopup handles hover previews
     tooltipText: ""
@@ -7211,24 +7201,72 @@ Panel {
       id: buttonHover
     }
 
-    // Status dot: tells a stopped server from one that is up but idle, which
-    // the monochrome glyph alone cannot. Hidden while a metric is showing,
-    // since a live number already says the server is up.
-    Rectangle {
-      visible: !button.showingMetric && (root.anyInstanceRunning || root.starting)
-      width: Style.space(5)
-      height: Style.space(5)
-      radius: width / 2
-      anchors.top: parent.top
-      anchors.right: parent.right
-      anchors.topMargin: Style.space(3)
-      anchors.rightMargin: Style.space(3)
-      // Three states, three readings. Idle used to be muted grey, which next
-      // to no dot at all -- which is what a stopped server shows -- was not a
-      // difference anyone could see at bar size.
-      color: root.starting ? Commons.Color.warning : Commons.Color.accent
-      opacity: root.starting ? 0.9
-        : (root.tokensPerSec > 0 || root.ppActive ? 1.0 : 0.5)
+    Row {
+      id: barRow
+      anchors.centerIn: parent
+      spacing: Style.space(6)
+      scale: button.pressScale
+
+      // The mark: one index card a server, in the order of the hover card.
+      // It is the status too, and it does not move: a card is hollow when its
+      // server is stopped, solid when it is up, in the warning colour while it
+      // starts and in the accent while it generates or reads a prompt.
+      Row {
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(2)
+
+        Repeater {
+          model: root.allStates
+          delegate: Item {
+            id: card
+            required property var modelData
+            readonly property bool up: !!card.modelData.running
+            readonly property bool busy: card.up &&
+              ((Number(card.modelData.tokensPerSec) || 0) > 0 || !!card.modelData.ppActive)
+            readonly property color ink: card.modelData.starting ? Commons.Color.warning
+              : (card.busy ? Commons.Color.accent : root.bar.foreground)
+            width: Style.space(7) + 1
+            height: Style.space(13) + 1
+
+            // The hard shadow, as under every sheet of the panel.
+            Rectangle {
+              visible: card.up
+              x: 1; y: Style.space(3) + 1
+              width: Style.space(7); height: Style.space(10)
+              radius: 1
+              color: Qt.alpha("#000000", 0.5)
+            }
+            // The index tab.
+            Rectangle {
+              width: Style.space(4); height: Style.space(4)
+              radius: 1
+              color: card.up || card.modelData.starting ? card.ink : Qt.alpha(card.ink, 0.45)
+            }
+            Rectangle {
+              y: Style.space(3)
+              width: Style.space(7); height: Style.space(10)
+              radius: 1
+              color: card.up || card.modelData.starting ? card.ink : "transparent"
+              border.width: 1
+              border.color: card.up || card.modelData.starting ? card.ink : Qt.alpha(card.ink, 0.45)
+            }
+          }
+        }
+      }
+
+      Text {
+        anchors.verticalCenter: parent.verticalCenter
+        visible: button.metric !== ""
+        text: button.metric
+        textFormat: Text.PlainText
+        // The floor is for a ticking number only, not for a lone "•".
+        width: /\d/.test(text) ? Math.max(implicitWidth, Math.ceil(barMetric.advanceWidth)) : implicitWidth
+        horizontalAlignment: Text.AlignRight
+        color: root.bar.foreground
+        font.family: root.bar.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        font.features: root.tabularFigures
+      }
     }
   }
 
