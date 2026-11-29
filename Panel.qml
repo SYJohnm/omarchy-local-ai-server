@@ -2118,6 +2118,168 @@ Panel {
     }
   }
 
+  // ---- What each server measures ----
+  //
+  // Read from the processes themselves while the panel is open: an adopted
+  // server is whatever answers on its port, not what the settings would launch.
+  property var serverStats: ({})
+  Process {
+    id: serverStatsProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.serverStats = Instances.parseStats(text)
+    }
+  }
+  Timer {
+    interval: 5000
+    repeat: true
+    triggeredOnStart: true
+    running: root.opened && root.anyInstanceRunning
+    onTriggered: {
+      if (serverStatsProc.running) return
+      var args = ["sh", "-c", Instances.STATS_SCRIPT, "_", root.host]
+      for (var i = 0; i < root.allStates.length; i++)
+        args.push(String(root.allStates[i].port), String(root.allStates[i].model || ""))
+      serverStatsProc.command = args
+      serverStatsProc.running = true
+    }
+  }
+
+  // One server as a sheet of paper: solid fill in the theme's colours, a hard
+  // offset shadow, an index tab naming the engine, then ruled rows -- one fact
+  // a line, label left, detail right. Children are laid out under the rows.
+  component ServerSheet: Item {
+    id: sheet
+    property var snap: ({})
+    property string title: ""
+    property string number: ""          // the instance's index, before the engine on the tab
+    property string engineFallback: ""
+    readonly property bool up: !!sheet.snap.running
+    readonly property var stat: root.serverStats[String(sheet.snap.port)] || null
+    // The binary that answers on the port names the engine; the setting only stands in for it.
+    property string engine: Instances.engineName(sheet.up && sheet.stat ? sheet.stat.exe : "", sheet.engineFallback)
+    readonly property real rate: Number(sheet.snap.tokensPerSec) || 0
+    property real lastRate: 0
+    onRateChanged: if (sheet.rate > 0) sheet.lastRate = sheet.rate
+    onUpChanged: if (!sheet.up) sheet.lastRate = 0
+    default property alias extras: sheetExtras.data
+
+    readonly property color ink: root.bar.foreground
+    readonly property color paper: Qt.tint(Commons.Color.popups.background, Qt.alpha(sheet.ink, 0.06))
+    readonly property color tone: sheet.snap.failed ? root.bar.urgent
+      : (sheet.up ? Commons.Color.accent : Qt.tint(sheet.paper, Qt.alpha(sheet.ink, 0.45)))
+    readonly property real lift: Style.space(3)
+
+    Layout.fillWidth: true
+    Layout.topMargin: sheetTab.height - Style.space(3)
+    Layout.rightMargin: sheet.lift
+    Layout.bottomMargin: sheet.lift
+    implicitHeight: sheetCol.implicitHeight + Style.space(16)
+
+    Rectangle {
+      x: sheet.lift; y: sheet.lift
+      width: parent.width; height: parent.height
+      radius: sheetBody.radius
+      color: Qt.alpha("#000000", 0.45)
+    }
+    Rectangle {
+      id: sheetTab
+      x: Style.space(12)
+      y: -height + Style.space(3)
+      width: sheetTabText.implicitWidth + Style.space(16)
+      height: sheetTabText.implicitHeight + Style.space(8)
+      radius: sheetBody.radius
+      color: sheet.tone
+      PanelText {
+        id: sheetTabText
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: -Style.space(1)
+        text: (sheet.number !== "" ? sheet.number + " · " : "") + sheet.engine
+        font.pixelSize: root.fontSizeSmall
+        font.bold: true
+        color: Commons.Color.popups.background
+      }
+    }
+    Rectangle {
+      id: sheetBody
+      anchors.fill: parent
+      radius: Style.space(3)
+      color: sheet.paper
+      border.width: 1
+      border.color: Qt.alpha(sheet.ink, 0.28)
+    }
+
+    ColumnLayout {
+      id: sheetCol
+      anchors.fill: parent
+      anchors.margins: Style.space(8)
+      spacing: Style.space(3)
+
+      RowLayout {
+        Layout.fillWidth: true
+        spacing: Style.space(8)
+        PanelText {
+          Layout.fillWidth: true
+          text: sheet.title
+          font.bold: true
+          elide: Text.ElideRight
+          opacity: sheet.up ? 1.0 : 0.6
+          HoverHandler { id: sheetTitleHover }
+          PanelToolTip {
+            visible: sheetTitleHover.hovered && String(sheet.snap.model || "") !== ""
+            text: Model.baseName(String(sheet.snap.model || ""))
+          }
+        }
+        PanelText {
+          text: Instances.stateLabel(sheet.snap)
+          color: sheet.snap.failed ? root.bar.urgent : (sheet.up ? Commons.Color.accent : sheet.ink)
+          opacity: sheet.up || sheet.snap.failed ? 0.95 : 0.5
+          font.pixelSize: root.fontSizeSmall
+          font.features: root.tabularFigures
+        }
+      }
+
+      Repeater {
+        model: Instances.facts(sheet.snap, sheet.stat, sheet.lastRate)
+        delegate: ColumnLayout {
+          id: factRow
+          required property var modelData
+          Layout.fillWidth: true
+          spacing: Style.space(2)
+          Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: Qt.alpha(sheet.ink, 0.12)
+          }
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(12)
+            PanelText {
+              text: factRow.modelData.label
+              font.pixelSize: root.fontSizeSmall
+              opacity: 0.55
+            }
+            PanelText {
+              Layout.fillWidth: true
+              text: factRow.modelData.detail
+              font.pixelSize: root.fontSizeSmall
+              font.features: root.tabularFigures
+              horizontalAlignment: Text.AlignRight
+              elide: Text.ElideRight
+            }
+          }
+        }
+      }
+
+      ColumnLayout {
+        id: sheetExtras
+        Layout.fillWidth: true
+        Layout.topMargin: Style.space(2)
+        spacing: Style.space(4)
+      }
+    }
+  }
+
   component PanelText: Text {
     textFormat: Text.PlainText
     color: root.bar.foreground
@@ -7132,9 +7294,11 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     // One fixed card for every page: switching tabs must not resize the
-    // panel. Pages that need more room scroll inside it.
+    // panel. Pages that need more room scroll inside it. It grows with the
+    // number of servers, each of which is a sheet on the Server page.
     contentWidth: fittedContentWidth(Style.space(380))
-    contentHeight: fittedContentHeight(Style.space(460), Style.space(600))
+    contentHeight: fittedContentHeight(Style.space(460 + 120 * Math.max(0, root.allStates.length - 1)),
+                                       Style.space(760))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -8153,10 +8317,22 @@ Panel {
           clip: true
 
           // Server ------------------------------------------------------
-          ColumnLayout {
+          // The page is taller than the card once a few servers run, so it scrolls.
+          Flickable {
+            id: serverFlick
             anchors.fill: parent
-            spacing: Style.space(8)
             visible: root.currentPage === 0
+            contentWidth: width
+            contentHeight: serverPage.implicitHeight
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          ColumnLayout {
+            id: serverPage
+            // Less a gutter: the scroll bar must not lie on the values.
+            width: serverFlick.width - Style.space(8)
+            height: Math.max(implicitHeight, serverFlick.height)
+            spacing: Style.space(8)
 
             // Instances section ---------------------------------------------
             //
@@ -8174,15 +8350,16 @@ Panel {
                 spacing: Style.space(6)
 
                 PanelText {
-                  text: "Instances"
+                  text: "Servers"
                   font.pixelSize: root.fontSizeSmall
                   opacity: 0.6
                   font.bold: true
                 }
 
                 PanelText {
-                  visible: root.multiInstance
-                  text: root.instancesRunning + "/" + root.instanceCount + " up" +
+                  // Counted over the same list on both sides, the decision model included.
+                  visible: root.allStates.length > 1
+                  text: root.instancesRunning + "/" + root.allStates.length + " up" +
                         (root.aggregateRate > 0 ? " · " + root.aggregateRate.toFixed(1) + " t/s" : "")
                   color: root.anyInstanceRunning ? Commons.Color.accent : root.bar.foreground
                   opacity: root.anyInstanceRunning ? 0.9 : 0.45
@@ -8243,201 +8420,144 @@ Panel {
               Repeater {
                 model: root.instanceCount
 
-                delegate: Rectangle {
+                delegate: ServerSheet {
                   id: instRow
                   required property int index
-                  readonly property var snap: root.instanceState(instRow.index)
+                  snap: root.instanceState(instRow.index)
                   readonly property bool isPrimary: !!instRow.snap.primary
-                  readonly property bool up: !!instRow.snap.running
                   readonly property bool pending:
                     !!instRow.snap.starting || !!instRow.snap.stopping
                   readonly property string modelPath: String(instRow.snap.model || "")
+                  readonly property string backendId: Instances.backendOf(root.backend, instRow.index)
 
-                  Layout.fillWidth: true
-                  implicitHeight: instCol.implicitHeight + Style.space(8)
-                  radius: root.radiusSurface
-                  color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.03)
-                  border.color: instRow.up
-                    ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.25)
-                    : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08)
-                  border.width: 1
+                  number: root.multiInstance ? String(instRow.index) : ""
+                  engineFallback: Backends.get(instRow.backendId).label
+                  // What this instance serves. The primary follows the Model
+                  // page; an extra index is assigned below, because it is the
+                  // only place that knows the index exists.
+                  title: instRow.isPrimary && root.routerMode && root.backend === "llamacpp"
+                    ? (root.running ? "Router · " + (root.runningModel !== ""
+                          ? Model.shortName(root.runningModel) : "no model loaded yet")
+                        : "Router mode (models.ini)")
+                    : (instRow.modelPath !== "" ? Model.shortName(instRow.modelPath) : "No model selected")
 
-                  ColumnLayout {
-                    id: instCol
-                    anchors.fill: parent
-                    anchors.margins: Style.space(6)
-                    spacing: Style.space(4)
+                  SearchableDropdown {
+                    Layout.fillWidth: true
+                    visible: !instRow.isPrimary && !instRow.up
+                    showLabel: false
+                    enabled: !instRow.up && !instRow.pending
+                    opacity: enabled ? 1.0 : 0.5
+                    options: root.instanceModelOptions(instRow.index)
+                    value: String(root.instanceModels[String(instRow.index)] || "")
+                    placeholderText: "Search models…"
+                    emptyText: root.activeScanning ? "Scanning…" : "No models found"
+                    triggerLabel: instRow.modelPath === ""
+                      ? "Pick a model for instance " + instRow.index : ""
+                    onChanged: function(v) { root.setInstanceModel(instRow.index, v) }
+                  }
 
-                    RowLayout {
-                      Layout.fillWidth: true
-                      spacing: Style.space(6)
+                  // Build. The primary's picker writes the selected model's
+                  // profile; an extra index keeps its own choice.
+                  BuildPickerRow {
+                    Layout.fillWidth: true
+                    visible: instRow.isPrimary && root.backend === "llamacpp" && !instRow.up
+                    readOnly: root.running || root.starting
+                  }
 
-                      Rectangle {
-                        width: 8
-                        height: 8
-                        radius: width / 2
-                        color: instRow.up
-                          ? Commons.Color.accent
-                          : (instRow.pending
-                              ? Commons.Color.urgent
-                              : (instRow.snap.failed
-                                  ? root.bar.urgent
-                                  : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.25)))
-                      }
+                  Dropdown {
+                    Layout.fillWidth: true
+                    visible: !instRow.isPrimary && instRow.backendId === "llamacpp" && !instRow.up
+                    showLabel: false
+                    enabled: !instRow.up && !instRow.pending
+                    opacity: enabled ? 1.0 : 0.5
+                    options: root.instanceBuildOptions()
+                    value: String(root.instanceBuilds[String(instRow.index)] || "")
+                    onChanged: function(v) { root.setInstanceBuild(instRow.index, v) }
+                  }
 
-                      PanelText {
-                        text: root.multiInstance ? "Instance " + instRow.index : "Server"
-                        font.bold: true
-                      }
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(6)
+                    Item { Layout.fillWidth: true }
 
-                      PanelText {
-                        text: instRow.snap.port > 0 ? ":" + instRow.snap.port : "no port"
-                        opacity: 0.5
-                        font.pixelSize: root.fontSizeSmall
-                      }
-
-                      PanelText {
-                        visible: text !== "" && text !== "this widget"
-                        text: Instances.ownerLabel(instRow.snap)
-                        opacity: 0.45
-                        font.pixelSize: root.fontSizeSmall
-                      }
-
-                      Item { Layout.fillWidth: true }
-
-                      PanelText {
-                        text: Instances.stateLabel(instRow.snap)
-                        color: instRow.snap.failed
-                          ? root.bar.urgent
-                          : (instRow.up ? Commons.Color.accent : root.bar.foreground)
-                        opacity: instRow.up ? 0.9 : (instRow.snap.failed ? 0.9 : 0.45)
-                        font.pixelSize: root.fontSizeSmall
-                        font.features: root.tabularFigures
+                    Button {
+                      bordered: true
+                      visible: instRow.isPrimary && root.backend === "llamacpp"
+                      text: root.routerMode ? "Router: on" : "Router: off"
+                      tooltipText: root.multiInstance
+                        ? "Router mode serves every model from one process, so it runs as a single instance"
+                        : "Serve every model in models.ini from one process"
+                      enabled: !root.running && !root.starting && !root.stopping
+                      onClicked: {
+                        // routerMode lives in settings.json (loadSettings /
+                        // flushSettings), not in the manifest -- it has no
+                        // schema entry and is never read through setting().
+                        // This used to call setWidgetSetting, which wrote a
+                        // key nothing reads, so the toggle was lost on the
+                        // next shell start unless an unrelated edit happened
+                        // to schedule a save.
+                        root.routerMode = !root.routerMode
                       }
                     }
 
-                    // What this instance serves. The primary follows the Model
-                    // page; an extra index is assigned here, because it is the
-                    // only place that knows the index exists.
-                    PanelText {
-                      Layout.fillWidth: true
-                      visible: instRow.isPrimary
-                      text: root.routerMode && root.backend === "llamacpp"
-                        ? (root.running ? "Router · " + (root.runningModel !== ""
-                              ? Model.baseName(root.runningModel) : "no model loaded yet")
-                            : "Router mode (models.ini)")
-                        : (instRow.modelPath !== ""
-                            ? (instRow.up ? "Loaded: " : "Ready: ") + Model.baseName(instRow.modelPath)
-                            : "No model selected")
-                      opacity: instRow.up ? 0.85 : 0.5
-                      elide: Text.ElideRight
-                      font.pixelSize: root.fontSizeSmall
-                    }
-
-                    SearchableDropdown {
-                      Layout.fillWidth: true
+                    Button {
+                      bordered: true
                       visible: !instRow.isPrimary
-                      showLabel: false
-                      enabled: !instRow.up && !instRow.pending
-                      opacity: enabled ? 1.0 : 0.5
-                      options: root.instanceModelOptions(instRow.index)
-                      value: String(root.instanceModels[String(instRow.index)] || "")
-                      placeholderText: "Search models…"
-                      emptyText: root.activeScanning ? "Scanning…" : "No models found"
-                      triggerLabel: instRow.modelPath === ""
-                        ? "Pick a model for instance " + instRow.index : ""
-                      onChanged: function(v) { root.setInstanceModel(instRow.index, v) }
+                      text: "Restart"
+                      tooltipText: "Stop and start this instance with its current model and build"
+                      enabled: instRow.up && !instRow.pending && !!instRow.snap.canStop
+                      onClicked: root.restartInstance(instRow.index)
                     }
 
-                    // Build. The primary's picker writes the selected model's
-                    // profile; an extra index keeps its own choice.
-                    BuildPickerRow {
-                      Layout.fillWidth: true
-                      visible: instRow.isPrimary
-                      readOnly: root.running || root.starting
-                    }
-
-                    Dropdown {
-                      Layout.fillWidth: true
-                      visible: !instRow.isPrimary && root.backend === "llamacpp"
-                      showLabel: false
-                      enabled: !instRow.up && !instRow.pending
-                      opacity: enabled ? 1.0 : 0.5
-                      options: root.instanceBuildOptions()
-                      value: String(root.instanceBuilds[String(instRow.index)] || "")
-                      onChanged: function(v) { root.setInstanceBuild(instRow.index, v) }
-                    }
-
-                    RowLayout {
-                      Layout.fillWidth: true
-                      spacing: Style.space(6)
-                      Item { Layout.fillWidth: true }
-
-                      Button {
-                        bordered: true
-                        visible: instRow.isPrimary && root.backend === "llamacpp"
-                        text: root.routerMode ? "Router: on" : "Router: off"
-                        tooltipText: root.multiInstance
-                          ? "Router mode serves every model from one process, so it runs as a single instance"
-                          : "Serve every model in models.ini from one process"
-                        enabled: !root.running && !root.starting && !root.stopping
-                        onClicked: {
-                          // routerMode lives in settings.json (loadSettings /
-                          // flushSettings), not in the manifest -- it has no
-                          // schema entry and is never read through setting().
-                          // This used to call setWidgetSetting, which wrote a
-                          // key nothing reads, so the toggle was lost on the
-                          // next shell start unless an unrelated edit happened
-                          // to schedule a save.
-                          root.routerMode = !root.routerMode
-                        }
-                      }
-
-                      Button {
-                        bordered: true
-                        visible: !instRow.isPrimary
-                        text: "Restart"
-                        tooltipText: "Stop and start this instance with its current model and build"
-                        enabled: instRow.up && !instRow.pending && !!instRow.snap.canStop
-                        onClicked: root.restartInstance(instRow.index)
-                      }
-
-                      Button {
-                        bordered: true
-                        text: instRow.up || instRow.snap.starting ? "Unload" : "Start"
-                        tooltipText: instRow.isPrimary
-                          ? ""
-                          : (instRow.snap.launchable || instRow.up
-                              ? ""
-                              : "Needs a model, a llama.cpp build, a free port and a systemd user session")
-                        enabled: instRow.isPrimary
-                          ? (!root.stopping && (root.running ? root.canStop : true))
-                          // ownsUnit, not canStop: canStop requires `running`,
-                          // so Unload rendered and stayed disabled for the
-                          // whole startup window -- up to startupTimeoutSec,
-                          // ten minutes, with no way to cancel a model that
-                          // was never going to load. InstanceRunner.stop()
-                          // handles the starting case already.
-                          : (instRow.up || instRow.snap.starting
-                              ? !!instRow.snap.ownsUnit && !instRow.snap.stopping
-                              : !!instRow.snap.launchable)
-                        onClicked: instRow.isPrimary
-                          ? root.toggleServer()
-                          : root.toggleInstance(instRow.index)
-                      }
-                    }
-
-                    PanelText {
-                      Layout.fillWidth: true
-                      visible: !instRow.isPrimary && String(instRow.snap.lastError || "") !== ""
-                      text: String(instRow.snap.lastError || "")
-                      color: root.bar.urgent
-                      wrapMode: Text.WordWrap
-                      maximumLineCount: 2
-                      elide: Text.ElideRight
-                      font.pixelSize: root.fontSizeSmall
+                    Button {
+                      bordered: true
+                      text: instRow.up || instRow.snap.starting ? "Unload" : "Start"
+                      tooltipText: instRow.isPrimary
+                        ? ""
+                        : (instRow.snap.launchable || instRow.up
+                            ? ""
+                            : "Needs a model, a llama.cpp build, a free port and a systemd user session")
+                      enabled: instRow.isPrimary
+                        ? (!root.stopping && (root.running ? root.canStop : true))
+                        // ownsUnit, not canStop: canStop requires `running`,
+                        // so Unload rendered and stayed disabled for the
+                        // whole startup window -- up to startupTimeoutSec,
+                        // ten minutes, with no way to cancel a model that
+                        // was never going to load. InstanceRunner.stop()
+                        // handles the starting case already.
+                        : (instRow.up || instRow.snap.starting
+                            ? !!instRow.snap.ownsUnit && !instRow.snap.stopping
+                            : !!instRow.snap.launchable)
+                      onClicked: instRow.isPrimary
+                        ? root.toggleServer()
+                        : root.toggleInstance(instRow.index)
                     }
                   }
+
+                  PanelText {
+                    Layout.fillWidth: true
+                    visible: !instRow.isPrimary && String(instRow.snap.lastError || "") !== ""
+                    text: String(instRow.snap.lastError || "")
+                    color: root.bar.urgent
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    font.pixelSize: root.fontSizeSmall
+                  }
+                }
+              }
+
+              // The decision model is a server too: same sheet, read-only here.
+              ServerSheet {
+                visible: root.decisionEnabled && !!root.decisionState
+                snap: root.decisionState || ({})
+                engine: "System One"
+                title: snap.model ? Model.shortName(snap.model) : "No model selected"
+
+                TextAction {
+                  Layout.alignment: Qt.AlignRight
+                  text: "Decision page ›"
+                  onClicked: root.currentPage = root.pageNames.length - 1
                 }
               }
 
@@ -8824,6 +8944,7 @@ Panel {
               maximumLineCount: 3
               elide: Text.ElideRight
             }
+          }
           }
 
           // Model -------------------------------------------------------

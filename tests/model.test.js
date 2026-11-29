@@ -915,3 +915,11 @@ test("shortenPath tolerates empty and nonsense input", () => {
   assert.strictEqual(Model.shortenPath(null, 40), "")
   assert.strictEqual(Model.shortenPath("/a/b/c", "nope"), "/a/b/c")
 })
+
+test("shortName keeps a model's family, size and quantisation", () => {
+  const short = require("../Model.js").shortName
+  assert.strictEqual(short("/m/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ3_M.gguf"), "Qwen3.6-35B IQ3_M")
+  assert.strictEqual(short("LFM3-1.7B-Q4_K_M.gguf"), "LFM3-1.7B Q4_K_M")
+  assert.strictEqual(short("/x/gpt-oss-20b-F16.gguf"), "gpt-oss-20b F16")
+  assert.strictEqual(short("/x/mystery-model.gguf"), "mystery-model")
+})

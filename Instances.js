@@ -318,6 +318,115 @@ function leadingPrompt(list) {
   return best
 }
 
+// ---- What a running server is, measured ----
+//
+// The settings say what the widget would launch; an adopted server is whatever
+// answers on the port. So the row is filled from the process itself: its
+// binary, its memory, the context it reports.
+
+// Arguments: host, then a port and a model path per server. One line per
+// server that listens: port, pid, binary, RSS kB, VRAM MiB (-1: no nvidia-smi),
+// context, model file bytes.
+// shortcut: only the listening process is measured, so PolyStrata's engine
+// (a child of its Python front) is not counted; sum the cgroup if that matters.
+var STATS_SCRIPT =
+  'host=$1; shift; gpu=; has=0\n' +
+  'command -v nvidia-smi >/dev/null 2>&1 && has=1 && ' +
+  'gpu=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null)\n' +
+  'while [ $# -ge 2 ]; do\n' +
+  '  port=$1; model=$2; shift 2\n' +
+  '  pid=$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -o "pid=[0-9]*" | head -n1 | cut -d= -f2)\n' +
+  '  [ -n "$pid" ] || continue\n' +
+  '  exe=$(basename "$(readlink /proc/$pid/exe 2>/dev/null)")\n' +
+  '  rss=$(awk \'/^VmRSS:/{print $2}\' /proc/$pid/status 2>/dev/null)\n' +
+  '  vram=-1; [ $has = 1 ] && vram=$(printf "%s\\n" "$gpu" | awk -F", *" -v p=$pid \'$1==p{s+=$2} END{print s+0}\')\n' +
+  '  ctx=$(curl -s -m 1 "http://$host:$port/props" 2>/dev/null | grep -o \'"n_ctx":[0-9]*\' | head -n1 | cut -d: -f2)\n' +
+  '  size=$(stat -Lc %s -- "$model" 2>/dev/null)\n' +
+  '  printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$port" "$pid" "${exe:-?}" "${rss:-0}" "$vram" "${ctx:-0}" "${size:-0}"\n' +
+  'done\n'
+
+/** STATS_SCRIPT's output as a map: port -> what that server measures. */
+function parseStats(text) {
+  var out = {}
+  var lines = String(text || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var f = lines[i].split("\t")
+    if (f.length < 7 || !/^\d+$/.test(f[0])) continue
+    out[f[0]] = {
+      pid: parseInt(f[1], 10) || 0,
+      exe: f[2].replace(/ \(deleted\)$/, ""),
+      rssMb: (parseInt(f[3], 10) || 0) / 1024,
+      vramMb: parseInt(f[4], 10),
+      ctx: parseInt(f[5], 10) || 0,
+      fileBytes: Number(f[6]) || 0
+    }
+  }
+  return out
+}
+
+/** The engine behind a server, from its binary; `fallback` when it tells nothing. */
+function engineName(exe, fallback) {
+  var e = String(exe || "").toLowerCase()
+  if (e.indexOf("rustingstrata") !== -1) return "RustingStrata"
+  if (e.indexOf("strata-poly") !== -1 || e.indexOf("polystrata") !== -1) return "PolyStrata"
+  if (e.indexOf("ollama") !== -1) return "Ollama"
+  if (e.indexOf("llama") !== -1) return "llama.cpp"
+  return String(fallback || "")
+}
+
+// A process that only opened the GPU holds a few hundred MiB there (192 for a
+// CPU-only llama-server on this driver), so less than this is no offload.
+var VRAM_FLOOR_MB = 512
+
+/**
+ * Where the model sits, from the VRAM the process holds against the size of
+ * its file: "GPU", "CPU", "GPU + CPU", or "" when the GPU cannot be read.
+ */
+function placement(vramMb, fileBytes) {
+  var v = Number(vramMb)
+  if (!isFinite(v) || v < 0) return ""
+  if (v < VRAM_FLOOR_MB) return "CPU"
+  var fileMb = Number(fileBytes) / 1048576
+  return fileMb > 0 && v < fileMb * 0.9 ? "GPU + CPU" : "GPU"
+}
+
+function formatMem(mb) {
+  var m = Number(mb) || 0
+  return m >= 1000 ? (m / 1024).toFixed(1) + " GB" : Math.round(m) + " MB"
+}
+
+/**
+ * The ruled rows of a server's sheet: one fact a line, label left, detail right.
+ *
+ * @param {object} inst      an instance snapshot
+ * @param {object} [stat]    its parseStats entry, when it listens
+ * @param {number} [lastRate] the last generation rate seen, tokens/s
+ * @returns {{label: string, detail: string}[]}
+ */
+function facts(inst, stat, lastRate) {
+  var s = inst || {}
+  var rows = []
+  var owner = ownerLabel(s)
+  rows.push({ label: "Port", detail: (s.port > 0 ? String(s.port) : "none") +
+    (owner === "" ? "" : " · " + (owner === "this widget" ? "started here" : owner)) })
+  if (s.build) rows.push({ label: "Build", detail: String(s.build) })
+  if (s.running && stat) {
+    var where = placement(stat.vramMb, stat.fileBytes)
+    if (where !== "") rows.push({ label: "Runs on", detail: where })
+    var mem = []
+    if (stat.vramMb > 0) mem.push(formatMem(stat.vramMb) + " VRAM")
+    if (stat.rssMb > 0) mem.push(formatMem(stat.rssMb) + " RAM")
+    if (mem.length) rows.push({ label: "Memory", detail: mem.join(" · ") })
+    if (stat.ctx > 0)
+      rows.push({ label: "Context", detail: String(stat.ctx).replace(/\B(?=(\d{3})+$)/g, ",") + " tokens" })
+  }
+  var tg = Number(s.tokensPerSec) || 0
+  var last = Number(lastRate) || 0
+  if (s.running && (tg > 0 || last > 0))
+    rows.push({ label: "Speed", detail: tg > 0 ? tg.toFixed(1) + " t/s" : "last " + last.toFixed(1) + " t/s" })
+  return rows
+}
+
 /** How many instances are up, for the "2/3 running" summary. */
 function runningCount(list) {
   var items = list || []
@@ -343,6 +452,12 @@ if (typeof module !== "undefined") {
     ownerLabel: ownerLabel,
     aggregateRate: aggregateRate,
     leadingPrompt: leadingPrompt,
-    runningCount: runningCount
+    runningCount: runningCount,
+    STATS_SCRIPT: STATS_SCRIPT,
+    parseStats: parseStats,
+    engineName: engineName,
+    placement: placement,
+    formatMem: formatMem,
+    facts: facts
   }
 }

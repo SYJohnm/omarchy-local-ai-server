@@ -328,6 +328,22 @@ function baseName(path) {
   return idx >= 0 ? path.slice(idx + 1) : path
 }
 
+// A model's name short enough for a row: the family up to its size, then the
+// quantisation -- "Qwen3.6-35B-A3B-Uncensored-...-IQ3_M.gguf" is "Qwen3.6-35B IQ3_M".
+// A name with no size in it is kept whole, less the extension.
+function shortName(path) {
+  var name = baseName(String(path || "")).replace(/\.gguf$/i, "")
+  var parts = name.split("-")
+  var size = -1
+  for (var i = 0; i < parts.length && size < 0; i++)
+    if (/^\d+(\.\d+)?[bm]$/i.test(parts[i])) size = i
+  if (size < 0) return name
+  var quant = ""
+  for (var j = parts.length - 1; j > size && quant === ""; j--)
+    if (/^(i?q\d|b?f(16|32)$)/i.test(parts[j])) quant = parts[j]
+  return parts.slice(0, size + 1).join("-") + (quant ? " " + quant : "")
+}
+
 function isMmprojName(name) {
   return /mmproj/i.test(name)
 }
@@ -860,6 +876,7 @@ if (typeof module !== "undefined") {
     dirName: dirName,
     ancestorDirs: ancestorDirs,
     baseName: baseName,
+    shortName: shortName,
     baseModelName: baseModelName,
     isMtpName: isMtpName,
     classifyModelFiles: classifyModelFiles,

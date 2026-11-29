@@ -325,3 +325,37 @@ test("beside RustingStrata the extra instances are llama.cpp servers", () => {
   assert.strictEqual(out[1].unitName, "p-llamacpp-1")
   assert.strictEqual(out[1].port, 8082)        // 8081 is the decision model's
 })
+
+// ---- What a running server is, measured ----
+
+test("a server's sheet is filled from what its process measures", () => {
+  const stats = Instances.parseStats(
+    "8080\t1515655\trustingstrata\t1211140\t6172\t65536\t15000000000\n" +
+    "8082\t1549369\tllama-server (deleted)\t1306996\t192\t4096\t1100000000\n" +
+    "garbage\n")
+  assert.deepStrictEqual(Object.keys(stats), ["8080", "8082"])
+  assert.strictEqual(stats["8082"].exe, "llama-server")
+  assert.strictEqual(Instances.engineName(stats["8080"].exe, "llama.cpp"), "RustingStrata")
+  assert.strictEqual(Instances.engineName("llama-server", ""), "llama.cpp")
+  assert.strictEqual(Instances.engineName("python3.13", "PolyStrata"), "PolyStrata")
+
+  const inst = { port: 8080, running: true, adopted: true, ownsUnit: true, tokensPerSec: 0 }
+  assert.deepStrictEqual(Instances.facts(inst, stats["8080"], 12.34), [
+    { label: "Port", detail: "8080 · adopted" },
+    { label: "Runs on", detail: "GPU + CPU" },
+    { label: "Memory", detail: "6.0 GB VRAM · 1.2 GB RAM" },
+    { label: "Context", detail: "65,536 tokens" },
+    { label: "Speed", detail: "last 12.3 t/s" }
+  ])
+  // Stopped: only what the settings know.
+  assert.deepStrictEqual(Instances.facts({ port: 8082, build: "b12602" }, stats["8082"], 5),
+    [{ label: "Port", detail: "8082" }, { label: "Build", detail: "b12602" }])
+})
+
+test("placement reads the VRAM a process holds against its model file", () => {
+  assert.strictEqual(Instances.placement(192, 1.1e9), "CPU")
+  assert.strictEqual(Instances.placement(6172, 15e9), "GPU + CPU")
+  assert.strictEqual(Instances.placement(5000, 4.5e9), "GPU")
+  assert.strictEqual(Instances.placement(5000, 0), "GPU")
+  assert.strictEqual(Instances.placement(-1, 4.5e9), "")
+})
