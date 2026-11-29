@@ -340,10 +340,12 @@ var STATS_SCRIPT =
   '  exe=$(basename "$(readlink /proc/$pid/exe 2>/dev/null)")\n' +
   '  rss=$(awk \'/^VmRSS:/{print $2}\' /proc/$pid/status 2>/dev/null)\n' +
   '  swap=$(awk \'/^VmSwap:/{print $2}\' /proc/$pid/status 2>/dev/null)\n' +
+  // utime + stime in clock ticks; the name in parentheses may hold spaces.
+  '  cpu=$(awk \'{sub(/.*\\) /,""); print $12+$13}\' /proc/$pid/stat 2>/dev/null)\n' +
   '  vram=-1; [ $has = 1 ] && vram=$(printf "%s\\n" "$gpu" | awk -F", *" -v p=$pid \'$1==p{s+=$2} END{print s+0}\')\n' +
   '  ctx=$(curl -s -m 1 "http://$host:$port/props" 2>/dev/null | grep -o \'"n_ctx":[0-9]*\' | head -n1 | cut -d: -f2)\n' +
   '  size=$(stat -Lc %s -- "$model" 2>/dev/null)\n' +
-  '  printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$port" "$pid" "${exe:-?}" "${rss:-0}" "$vram" "${ctx:-0}" "${size:-0}" "${swap:-0}"\n' +
+  '  printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$port" "$pid" "${exe:-?}" "${rss:-0}" "$vram" "${ctx:-0}" "${size:-0}" "${swap:-0}" "${cpu:-0}"\n' +
   'done\n'
 
 /** STATS_SCRIPT's output as a map: port -> what that server measures. */
@@ -360,7 +362,8 @@ function parseStats(text) {
       vramMb: parseInt(f[4], 10),
       ctx: parseInt(f[5], 10) || 0,
       fileBytes: Number(f[6]) || 0,
-      swapMb: (parseInt(f[7], 10) || 0) / 1024
+      swapMb: (parseInt(f[7], 10) || 0) / 1024,
+      cpuTicks: parseInt(f[8], 10) || 0
     }
   }
   return out
@@ -390,6 +393,32 @@ function placement(vramMb, fileBytes) {
   if (v < VRAM_FLOOR_MB) return "CPU"
   var fileMb = Number(fileBytes) / 1048576
   return fileMb > 0 && v < fileMb * 0.9 ? "GPU + CPU" : "GPU"
+}
+
+/**
+ * The part of a model that sits on the GPU, 0..1, or -1 when it cannot be
+ * told. The launch setting wins when it is a real count (layers on the GPU
+ * over the model's layers); with "auto" (-1) or no layer count, it is what
+ * the process holds in VRAM against the size of the model's file.
+ */
+function gpuShare(ngl, layers, vramMb, fileBytes) {
+  var n = parseInt(ngl, 10), l = Number(layers) || 0
+  if (isFinite(n) && n >= 0 && l > 0) return Math.min(1, n / l)
+  var v = Number(vramMb), fileMb = Number(fileBytes) / 1048576
+  if (!isFinite(v) || v < 0 || !(fileMb > 0)) return -1
+  return v < VRAM_FLOOR_MB ? 0 : Math.min(1, v / fileMb)
+}
+
+/**
+ * How much of the machine's processors a server used between two samples of
+ * STATS_SCRIPT, 0..1 over all cores; -1 without an earlier sample of the
+ * same process.
+ */
+function cpuShare(prev, cur, dtMs, cores) {
+  if (!prev || !cur || prev.pid !== cur.pid || !(dtMs > 0)) return -1
+  // shortcut: 100 ticks a second (USER_HZ on every Linux this runs on), read getconf CLK_TCK if that ever differs
+  var seconds = (cur.cpuTicks - prev.cpuTicks) / 100
+  return Math.max(0, Math.min(1, seconds / (dtMs / 1000) / Math.max(1, Number(cores) || 1)))
 }
 
 function formatMem(mb) {
@@ -487,6 +516,8 @@ if (typeof module !== "undefined") {
     placement: placement,
     formatMem: formatMem,
     facts: facts,
-    rateLine: rateLine
+    rateLine: rateLine,
+    gpuShare: gpuShare,
+    cpuShare: cpuShare
   }
 }

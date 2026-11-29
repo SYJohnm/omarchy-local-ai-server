@@ -375,3 +375,22 @@ test("placement reads the VRAM a process holds against its model file", () => {
   assert.strictEqual(Instances.placement(5000, 0), "GPU")
   assert.strictEqual(Instances.placement(-1, 4.5e9), "")
 })
+
+test("the part of a model on the GPU: the layer setting, else what the process holds", () => {
+  assert.strictEqual(Instances.gpuShare("0", 16, 176, 1.1e9), 0)        // told to stay on the CPU
+  assert.strictEqual(Instances.gpuShare("8", 32, 0, 0), 0.25)
+  assert.strictEqual(Instances.gpuShare("999", 32, 0, 0), 1)
+  // auto: 6172 MiB held of a 15 GB file
+  assert.ok(Math.abs(Instances.gpuShare("-1", 40, 6172, 15e9) - 0.431) < 0.01)
+  assert.strictEqual(Instances.gpuShare("-1", 0, 194, 1.5e9), 0)        // a CUDA context, not a model
+  assert.strictEqual(Instances.gpuShare("-1", 0, -1, 1.5e9), -1)        // no nvidia-smi
+})
+
+test("a server's processor use is the ticks spent between two samples", () => {
+  const a = Instances.parseStats("8082\t7\tllama-server\t1\t0\t8192\t1\t0\t1000\n")["8082"]
+  const b = Instances.parseStats("8082\t7\tllama-server\t1\t0\t8192\t1\t0\t5000\n")["8082"]
+  assert.strictEqual(a.cpuTicks, 1000)
+  assert.strictEqual(Instances.cpuShare(a, b, 5000, 16), 0.5)          // 40 s of CPU in 5 s on 16 cores
+  assert.strictEqual(Instances.cpuShare(null, b, 5000, 16), -1)
+  assert.strictEqual(Instances.cpuShare({ pid: 9, cpuTicks: 0 }, b, 5000, 16), -1)   // another process
+})

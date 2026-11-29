@@ -2167,18 +2167,26 @@ Panel {
   // Read from the processes themselves while the panel is open: an adopted
   // server is whatever answers on its port, not what the settings would launch.
   property var serverStats: ({})
+  property real serverStatsAtMs: 0
   Process {
     id: serverStatsProc
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.serverStats = Instances.parseStats(text)
+      onStreamFinished: {
+        var next = Instances.parseStats(text), now = Date.now()
+        for (var port in next)
+          next[port].cpu = Instances.cpuShare(root.serverStats[port], next[port], now - root.serverStatsAtMs,
+                                              root.hardware ? root.hardware.cores : 0)
+        root.serverStatsAtMs = now
+        root.serverStats = next
+      }
     }
   }
   Timer {
     interval: 5000
     repeat: true
     triggeredOnStart: true
-    running: root.opened && root.anyInstanceRunning
+    running: (root.opened || briefPopup.open) && root.anyInstanceRunning
     onTriggered: {
       if (serverStatsProc.running) return
       var args = ["sh", "-c", Instances.STATS_SCRIPT, "_", root.host]
@@ -2339,6 +2347,8 @@ Panel {
           }
         }
       }
+
+      ServerGauges { snap: sheet.snap }
 
       ColumnLayout {
         id: sheetExtras
@@ -2514,6 +2524,102 @@ Panel {
                     Qt.alpha(root.bar.foreground, pscroll.hovered ? 0.5 : 0.3))
         border.width: 1
         border.color: Qt.alpha(root.bar.foreground, 0.4)
+      }
+    }
+  }
+
+  // The part of a server's model on the GPU (Instances.gpuShare), from its
+  // own launch setting: the decision model's, the first server's live one, or
+  // an extra instance's profile.
+  function shareOf(snap, stat) {
+    var s = snap || {}
+    var isDecision = Number(s.index) === -1
+    var index = Math.max(0, Number(s.index) || 0)
+    var backendId = isDecision ? "llamacpp" : Instances.backendOf(root.backend, index)
+    var model = String(s.model || "")
+    var ngl = !Backends.supports(backendId, "ngl") ? ""
+      : isDecision ? root.decisionTuning.gpuLayers
+      : index === 0 ? root.gpuLayers
+      : Profiles.resolveFor(root.profiles, backendId, model, String(root.instanceBuilds[String(index)] || "")).gpuLayers
+    var geo = root.modelGeometry[model]
+    return Instances.gpuShare(String(ngl), geo ? geo.block_count : 0,
+                              stat ? stat.vramMb : -1, stat ? stat.fileBytes : 0)
+  }
+
+  // Two small drawings for a server that is up, on its sheet and in the bar's
+  // card: the layers of the model with the part on the GPU lit, and a meter --
+  // VRAM held against the card's, processors used against the machine's,
+  // speed against the server's own best.
+  component ServerGauges: RowLayout {
+    id: gauges
+    property var snap: ({})
+    readonly property var stat: root.serverStats[String(gauges.snap.port)] || null
+    readonly property real share: root.shareOf(gauges.snap, gauges.stat)
+    readonly property real tg: Number(gauges.snap.tokensPerSec) || 0
+    visible: !!gauges.snap.running && gauges.stat !== null
+    Layout.fillWidth: true
+    Layout.topMargin: Style.space(3)
+    Layout.bottomMargin: Style.space(3)
+    spacing: Style.space(6)
+
+    Column {
+      Layout.alignment: Qt.AlignVCenter
+      spacing: Style.space(1)
+      Repeater {
+        model: 4
+        Rectangle {
+          required property int index
+          // Lit from the bottom up, as layers are offloaded.
+          readonly property bool lit: gauges.share >= 0 && (4 - index) <= Math.ceil(gauges.share * 4 - 0.001)
+          width: Style.space(14); height: Style.space(3)
+          radius: 1
+          color: lit ? Commons.Color.accent : "transparent"
+          border.width: 1
+          border.color: lit ? Commons.Color.accent : Qt.alpha(root.bar.foreground, 0.4)
+        }
+      }
+    }
+    PanelText {
+      Layout.alignment: Qt.AlignVCenter
+      text: gauges.share < 0 ? "GPU ?" : "GPU " + Math.round(gauges.share * 100) + "%"
+      font.pixelSize: root.fontSizeSmall
+      font.features: root.tabularFigures
+      opacity: 0.7
+    }
+    Item { Layout.fillWidth: true }
+    Column {
+      spacing: Style.space(2)
+      Repeater {
+        model: [
+          { label: "VRAM", part: root.hardware && root.hardware.vramMb > 0 && gauges.stat && gauges.stat.vramMb > 0
+                                 ? gauges.stat.vramMb / root.hardware.vramMb : 0 },
+          { label: "CPU", part: gauges.stat && gauges.stat.cpu > 0 ? gauges.stat.cpu : 0 },
+          { label: "t/s", part: gauges.tg > 0 ? gauges.tg / (root.ratePeaks[gauges.snap.port] || gauges.tg) : 0 }
+        ]
+        Row {
+          required property var modelData
+          spacing: Style.space(4)
+          PanelText {
+            width: Style.space(34)
+            horizontalAlignment: Text.AlignRight
+            text: modelData.label
+            font.pixelSize: Style.space(9)
+            opacity: 0.55
+          }
+          Rectangle {
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(70); height: Style.space(5)
+            radius: 1
+            color: "transparent"
+            border.width: 1
+            border.color: Qt.alpha(root.bar.foreground, 0.4)
+            Rectangle {
+              width: parent.width * Math.max(0, Math.min(1, modelData.part)); height: parent.height
+              radius: 1
+              color: Commons.Color.accent
+            }
+          }
+        }
       }
     }
   }
@@ -7238,82 +7344,12 @@ Panel {
       spacing: Style.space(6)
       scale: button.pressScale
 
-      // The mark: one index card, the same size whatever the number of
-      // servers (a card each grew with the count). The number on it is how
-      // many are up; a second sheet behind says there are several. It is the
-      // status too: hollow when nothing runs, solid when
-      // something does, in the warning colour while a server starts and in
-      // the accent while one generates or reads a prompt.
-      Item {
-        id: mark
+      // The mark: a llama (LlamaMark.qml), one whatever the number of
+      // servers, in the pose of the most active of them.
+      LlamaMark {
         anchors.verticalCenter: parent.verticalCenter
-        readonly property int up: Instances.runningCount(root.allStates)
-        readonly property bool starting: root.allStates.some(function(s) { return !!s.starting })
-        readonly property bool busy: root.aggregateRate > 0 || root.leadingPrompt !== null
-        property color ink: mark.starting ? Commons.Color.warning
-          : (mark.busy ? Commons.Color.accent : root.bar.foreground)
-        Behavior on ink { ColorAnimation { duration: Style.duration(220) } }
-        readonly property bool solid: mark.up > 0 || mark.starting
-
-        // It moves only while there is something to say, and rests otherwise:
-        // working, the tab runs along the card and the sheet behind slips out
-        // and back, as when leafing through an index; starting, the card
-        // breathes. Idle or stopped, nothing runs.
-        property real leaf: 0
-        SequentialAnimation on leaf {
-          running: mark.busy && root.visible && !Style.reduceMotion
-          loops: Animation.Infinite
-          NumberAnimation { to: 1; duration: Style.duration(700); easing.type: Easing.InOutSine }
-          NumberAnimation { to: 0; duration: Style.duration(700); easing.type: Easing.InOutSine }
-          onRunningChanged: if (!running) mark.leaf = 0
-        }
-        SequentialAnimation on opacity {
-          running: mark.starting && root.visible && !Style.reduceMotion
-          loops: Animation.Infinite
-          NumberAnimation { to: 0.4; duration: Style.duration(500); easing.type: Easing.InOutSine }
-          NumberAnimation { to: 1; duration: Style.duration(500); easing.type: Easing.InOutSine }
-          onRunningChanged: if (!running) mark.opacity = 1
-        }
-        width: Style.space(19)
-        height: Style.space(17)
-
-        // The sheet behind, with the hard offset of the panel's shadows.
-        Rectangle {
-          visible: root.allStates.length > 1
-          x: Style.space(3) + mark.leaf * Style.space(1.5); y: Style.space(5) + mark.leaf * Style.space(1.5)
-          width: Style.space(14); height: Style.space(11)
-          radius: 1
-          color: "transparent"
-          border.width: 1
-          border.color: Qt.alpha(mark.ink, mark.solid ? 0.6 : 0.35)
-        }
-        // The index tab.
-        Rectangle {
-          x: mark.leaf * Style.space(7)
-          width: Style.space(7); height: Style.space(4)
-          radius: 1
-          color: mark.solid ? mark.ink : Qt.alpha(mark.ink, 0.45)
-        }
-        Rectangle {
-          id: markSheet
-          y: Style.space(3)
-          width: Style.space(14); height: Style.space(11)
-          radius: 1
-          color: mark.solid ? mark.ink : Commons.Color.popups.background
-          border.width: 1
-          border.color: mark.solid ? mark.ink : Qt.alpha(mark.ink, 0.45)
-
-          Text {
-            anchors.centerIn: parent
-            visible: mark.up > 0
-            text: mark.up
-            textFormat: Text.PlainText
-            color: Commons.Color.popups.background
-            font.family: root.bar.fontFamily
-            font.pixelSize: Style.space(mark.up > 9 ? 8 : 10)
-            font.bold: true
-          }
-        }
+        servers: root.allStates
+        ink: root.bar.foreground
       }
 
       Text {
@@ -7332,6 +7368,21 @@ Panel {
         font.features: root.tabularFigures
       }
     }
+  }
+
+  // The fastest each server has been seen to generate, by port: what the
+  // card's speed bar is measured against.
+  property var ratePeaks: ({})
+  onAllStatesChanged: {
+    var peaks = root.ratePeaks, changed = false
+    for (var i = 0; i < root.allStates.length; i++) {
+      var s = root.allStates[i], tg = Number(s.tokensPerSec) || 0
+      if (tg > (peaks[s.port] || 0)) {
+        if (!changed) { peaks = Object.assign({}, peaks); changed = true }
+        peaks[s.port] = tg
+      }
+    }
+    if (changed) root.ratePeaks = peaks
   }
 
   Timer { id: briefGrace; interval: 300; onTriggered: briefPopup.keep = false }
@@ -7381,7 +7432,7 @@ Panel {
             Rectangle {
               width: 8; height: 8; radius: 4
               color: briefRow.up ? Commons.Color.accent
-                : (briefRow.modelData.starting ? Commons.Color.warning : Commons.Color.muted)
+                : (briefRow.modelData.starting ? root.bar.foreground : Commons.Color.muted)
             }
             PanelText {
               text: briefRow.index >= root.instanceStates.length ? "System One"
@@ -7418,6 +7469,11 @@ Panel {
               font.pixelSize: root.fontSizeSmall
               font.features: root.tabularFigures
             }
+          }
+
+          ServerGauges {
+            snap: briefRow.modelData
+            Layout.leftMargin: Style.space(14)
           }
         }
       }
