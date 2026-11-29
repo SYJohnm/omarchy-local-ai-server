@@ -2574,6 +2574,7 @@ Panel {
           width: Style.space(14); height: Style.space(3)
           radius: 1
           color: lit ? Commons.Color.accent : "transparent"
+          Behavior on color { ColorAnimation { duration: Style.duration(260) } }
           border.width: 1
           border.color: lit ? Commons.Color.accent : Qt.alpha(root.bar.foreground, 0.4)
         }
@@ -2590,19 +2591,22 @@ Panel {
     Column {
       spacing: Style.space(2)
       Repeater {
-        model: [
-          { label: "VRAM", part: root.hardware && root.hardware.vramMb > 0 && gauges.stat && gauges.stat.vramMb > 0
-                                 ? gauges.stat.vramMb / root.hardware.vramMb : 0 },
-          { label: "CPU", part: gauges.stat && gauges.stat.cpu > 0 ? gauges.stat.cpu : 0 },
-          { label: "t/s", part: gauges.tg > 0 ? gauges.tg / (root.ratePeaks[gauges.snap.port] || gauges.tg) : 0 }
-        ]
+        // Labels only: with the values in the model every bar was rebuilt on
+        // each new value and could not ease to it.
+        model: ["VRAM", "CPU", "t/s"]
         Row {
-          required property var modelData
+          id: gaugeBar
+          required property string modelData
+          readonly property real part: gaugeBar.modelData === "VRAM"
+              ? (root.hardware && root.hardware.vramMb > 0 && gauges.stat && gauges.stat.vramMb > 0
+                 ? gauges.stat.vramMb / root.hardware.vramMb : 0)
+            : gaugeBar.modelData === "CPU" ? (gauges.stat && gauges.stat.cpu > 0 ? gauges.stat.cpu : 0)
+            : (gauges.tg > 0 ? gauges.tg / (root.ratePeaks[gauges.snap.port] || gauges.tg) : 0)
           spacing: Style.space(4)
           PanelText {
             width: Style.space(34)
             horizontalAlignment: Text.AlignRight
-            text: modelData.label
+            text: gaugeBar.modelData
             font.pixelSize: Style.space(9)
             opacity: 0.55
           }
@@ -2614,7 +2618,8 @@ Panel {
             border.width: 1
             border.color: Qt.alpha(root.bar.foreground, 0.4)
             Rectangle {
-              width: parent.width * Math.max(0, Math.min(1, modelData.part)); height: parent.height
+              width: parent.width * Math.max(0, Math.min(1, gaugeBar.part)); height: parent.height
+              Behavior on width { NumberAnimation { duration: Style.duration(400); easing.type: Easing.OutCubic } }
               radius: 1
               color: Commons.Color.accent
             }
@@ -7341,7 +7346,7 @@ Panel {
     Row {
       id: barRow
       anchors.centerIn: parent
-      spacing: Style.space(6)
+      spacing: 0
       scale: button.pressScale
 
       // The mark: a llama (LlamaMark.qml), one whatever the number of
@@ -7352,20 +7357,42 @@ Panel {
         ink: root.bar.foreground
       }
 
-      Text {
+      // The number slides out beside the mark and back in, instead of
+      // popping: its slot opens and closes, and the text fades with it. The
+      // last reading stays in place while it leaves.
+      Item {
+        id: metricSlot
         anchors.verticalCenter: parent.verticalCenter
-        visible: button.metric !== ""
-        text: button.metric
-        textFormat: Text.PlainText
-        // The floor is for a ticking number only, not for a lone "•". The
-        // number stays against its mark: right-aligned, a short reading like
-        // "0%" floated away from it across the empty slot.
-        width: /\d/.test(text) ? Math.max(implicitWidth, Math.ceil(barMetric.advanceWidth)) : implicitWidth
-        horizontalAlignment: Text.AlignLeft
-        color: root.bar.foreground
-        font.family: root.bar.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        font.features: root.tabularFigures
+        readonly property bool shown: button.metric !== ""
+        property string reading: ""
+        Connections {
+          target: button
+          function onMetricChanged() { if (button.metric !== "") metricSlot.reading = button.metric }
+        }
+        Component.onCompleted: metricSlot.reading = button.metric
+        // The floor is for a ticking number only, not for a lone "•".
+        readonly property real full: Style.space(6) +
+          (/\d/.test(metricSlot.reading) ? Math.max(metricText.implicitWidth, Math.ceil(barMetric.advanceWidth))
+                                         : metricText.implicitWidth)
+        width: metricSlot.shown ? metricSlot.full : 0
+        height: metricText.implicitHeight
+        opacity: metricSlot.shown ? 1 : 0
+        clip: true
+        Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: Style.duration(220) } }
+
+        Text {
+          id: metricText
+          // Against its mark: right-aligned, a short reading like "0%"
+          // floated away from it across the empty slot.
+          x: Style.space(6)
+          text: metricSlot.reading
+          textFormat: Text.PlainText
+          color: root.bar.foreground
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          font.features: root.tabularFigures
+        }
       }
     }
   }
@@ -7413,11 +7440,13 @@ Panel {
       // under it. A single header naming the first server's engine made the
       // others read as more instances of it.
       Repeater {
-        model: root.allStates
+        // By count, not by the list: a list as model rebuilt every row on
+        // every tick of a rate, and nothing in a row could ease.
+        model: root.allStates.length
         delegate: ColumnLayout {
           id: briefRow
-          required property var modelData
           required property int index
+          readonly property var modelData: root.allStates[briefRow.index] || ({})
           // Its own generation (tg) and prompt (pp) rates, not the first server's.
           readonly property string rates: Instances.rateLine(briefRow.modelData)
           readonly property bool up: !!briefRow.modelData.running
@@ -11316,54 +11345,23 @@ Panel {
 
             // Every other page leads with one of these, and a page that opens
             // straight onto a card does not read as part of the set.
-            Item {
+            // The same sheet as any server -- title, measured facts, gauges --
+            // with the decision model's own pickers and settings under it.
+            ServerSheet {
               id: decisionCard
-              Layout.fillWidth: true
-              Layout.topMargin: decisionPaper.tabRise + Style.space(2)
-              Layout.rightMargin: decisionPaper.lift
-              Layout.bottomMargin: decisionPaper.lift
               visible: root.decisionEnabled
-              implicitHeight: decisionCol.implicitHeight + Style.space(16)
-              Paper {
-                id: decisionPaper
-                tab: "System One"
-                tone: decisionCard.up ? Commons.Color.accent : decisionPaper.quiet
-              }
-              readonly property var snap: root.decisionState
-              readonly property bool up: !!(decisionCard.snap && decisionCard.snap.running)
-              readonly property bool pending:
-                !!(decisionCard.snap && (decisionCard.snap.starting || decisionCard.snap.stopping))
-              readonly property bool starting: !!(decisionCard.snap && decisionCard.snap.starting)
-
-              ColumnLayout {
-                id: decisionCol
-                anchors.fill: parent
-                anchors.margins: Style.space(8)
-                spacing: Style.space(4)
+              snap: root.decisionState || ({})
+              engine: "System One"
+              title: root.systemoneModel !== "" ? Model.shortName(root.systemoneModel) : "No model selected"
+              readonly property bool pending: !!decisionCard.snap.starting || !!decisionCard.snap.stopping
+              readonly property bool starting: !!decisionCard.snap.starting
+              // As on an instance's sheet: what can only change while it is
+              // stopped is only shown while it is stopped.
+              readonly property bool settable: !decisionCard.up && !decisionCard.pending
 
                 RowLayout {
                   Layout.fillWidth: true
-                  spacing: Style.space(6)
-
-                  // The tab names the engine; the title is what it serves.
-                  WordText {
-                    Layout.fillWidth: true
-                    full: root.systemoneModel !== "" ? Model.shortName(root.systemoneModel) : "No model selected"
-                    font.bold: true
-                    opacity: decisionCard.up ? 1.0 : 0.6
-                  }
-
-                  PanelText {
-                    text: root.decisionState ? Instances.stateLabel(root.decisionState) : "stopped"
-                    color: decisionCard.up ? Commons.Color.accent : root.bar.foreground
-                    opacity: decisionCard.up ? 0.9 : 0.45
-                    font.pixelSize: root.fontSizeSmall
-                    font.features: root.tabularFigures
-                  }
-                }
-
-                RowLayout {
-                  Layout.fillWidth: true
+                  visible: decisionCard.settable
                   spacing: Style.space(4)
 
                   SearchableDropdown {
@@ -11391,6 +11389,7 @@ Panel {
                 // chat side can stay on an old fork that has no endpoint.
                 Dropdown {
                   Layout.fillWidth: true
+                  visible: decisionCard.settable
                   showLabel: false
                   enabled: !decisionCard.up && !decisionCard.pending
                   opacity: enabled ? 1.0 : 0.5
@@ -11408,6 +11407,8 @@ Panel {
                 // port alone is not an address, and this is the one the
                 // decision client has to be pointed at.
                 ValueRow {
+                  // Running, the sheet's Address line already says it.
+                  visible: decisionCard.settable
                   label: "host:port"
                   value: root.host + ":" + root.systemonePort
                   editable: !decisionCard.up && !decisionCard.starting
@@ -11420,7 +11421,7 @@ Panel {
                 }
 
                 ValueRow {
-                  label: "GPU layers"
+                  label: "GPU layers at start"
                   // The registry owns what "unset" means for a field;
                   // repeating the number here would be a second source.
                   hint: String(root.builtinDefaults.gpuLayers)
@@ -11433,25 +11434,11 @@ Panel {
                 }
 
                 ValueRow {
-                  label: "Context"
+                  label: "Context at start"
                   hint: String(root.builtinDefaults.systemoneCtx)
                   value: root.systemoneCtx
                   inputValidator: IntValidator { bottom: 0; top: 1048576 }
                   onCommitted: function(committedText) { root.systemoneCtx = committedText }
-                }
-
-                // What its process measures, as on a server's sheet (the address is above).
-                Repeater {
-                  model: Instances.facts(decisionCard.snap || {},
-                                         decisionCard.snap ? root.serverStats[String(decisionCard.snap.port)] || null : null,
-                                         0, root.host)
-                           .filter(function(r) { return r.label !== "Address" && r.label !== "Build" })
-                  delegate: ValueRow {
-                    required property var modelData
-                    editable: false
-                    label: modelData.label === "Context" ? "Context in use" : modelData.label
-                    value: modelData.detail
-                  }
                 }
 
                 RowLayout {
@@ -11490,7 +11477,6 @@ Panel {
                   elide: Text.ElideRight
                   font.pixelSize: root.fontSizeSmall
                 }
-              }
             }
 
             ValueRow {
