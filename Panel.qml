@@ -2365,6 +2365,61 @@ Panel {
     elide: Text.ElideRight
   }
 
+  // The panel's button: a key cut from the same paper as the sheets. Solid
+  // face, hard offset shadow, and it goes down into its shadow when pressed.
+  // `primary` is the one a block leads with (Start, a pending Restart).
+  // `able`, not `enabled`: a disabled Item gets no hover, and the tooltip is
+  // what says why the button cannot be pressed.
+  component PaperButton: Item {
+    id: pb
+    property string text: ""
+    property string tooltipText: ""
+    property bool primary: false
+    property bool able: true
+    signal clicked()
+    readonly property real drop: Style.space(2)
+    readonly property bool down: pbMouse.pressed && pb.able
+    implicitWidth: pbText.implicitWidth + Style.space(20) + pb.drop
+    implicitHeight: pbText.implicitHeight + Style.space(10) + pb.drop
+    opacity: pb.able ? 1.0 : 0.4
+
+    Rectangle {
+      visible: pb.able
+      x: pb.drop; y: pb.drop
+      width: pbFace.width; height: pbFace.height
+      radius: pbFace.radius
+      color: Qt.alpha("#000000", 0.45)
+    }
+    Rectangle {
+      id: pbFace
+      x: pb.down ? pb.drop : 0
+      y: pb.down ? pb.drop : 0
+      width: pb.width - pb.drop
+      height: pb.height - pb.drop
+      radius: Style.space(3)
+      color: pb.primary ? Commons.Color.accent
+        : Qt.tint(Commons.Color.popups.background,
+                  Qt.alpha(root.bar.foreground, pbMouse.containsMouse && pb.able ? 0.22 : 0.12))
+      border.width: 1
+      border.color: pb.primary ? Commons.Color.accent : Qt.alpha(root.bar.foreground, 0.4)
+      PanelText {
+        id: pbText
+        anchors.centerIn: parent
+        text: pb.text
+        font.bold: pb.primary
+        color: pb.primary ? Commons.Color.popups.background : root.bar.foreground
+      }
+    }
+    MouseArea {
+      id: pbMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: pb.able ? Qt.PointingHandCursor : Qt.ArrowCursor
+      onClicked: if (pb.able) pb.clicked()
+    }
+    PanelToolTip { visible: pbMouse.containsMouse && pb.tooltipText !== ""; text: pb.tooltipText }
+  }
+
   // A small index tab to pick one thing among a few, as on a file box.
   component IndexTab: Rectangle {
     id: itab
@@ -2519,21 +2574,29 @@ Panel {
     property bool active: false
     signal clicked()
 
-    color: action.active ? Commons.Color.accent : root.bar.foreground
-    opacity: actionMouse.containsMouse ? 1.0 : (action.active ? 1.0 : 0.65)
+    color: action.active ? Commons.Color.popups.background : root.bar.foreground
+    opacity: action.active || actionMouse.containsMouse ? 1.0 : 0.8
     font.family: root.bar.fontFamily
     font.pixelSize: root.fontSize
+    font.bold: action.active
 
-    // Everything else in the panel is a label with a value on the right, and
-    // those are clickable too, so plain text said nothing about which words
-    // do something. The outline is the only thing here that means "press me":
-    // it stays drawn rather than appearing on hover, since a thing you have
-    // to touch to discover is not an affordance.
+    // The small version of PaperButton, for actions that sit inside rows: the
+    // same face and hard shadow, tighter padding. The key stays drawn rather
+    // than appearing on hover, since a thing you have to touch to discover is
+    // not an affordance. `active` is the one that leads (Done).
     leftPadding: Style.spacing.controlPaddingX
     rightPadding: Style.spacing.controlPaddingX
-    topPadding: Style.space(1)
-    bottomPadding: Style.space(1)
+    topPadding: Style.space(2)
+    bottomPadding: Style.space(2)
 
+    Rectangle {
+      z: -2
+      x: actionChip.x + Style.space(2) - (actionMouse.pressed ? Style.space(2) : 0)
+      y: actionChip.y + Style.space(2) - (actionMouse.pressed ? Style.space(2) : 0)
+      width: actionChip.width; height: actionChip.height
+      radius: actionChip.radius
+      color: Qt.alpha("#000000", 0.45)
+    }
     Rectangle {
       id: actionChip
       z: -1
@@ -2544,14 +2607,12 @@ Panel {
       x: action.horizontalAlignment === Text.AlignRight ? action.width - width
         : (action.horizontalAlignment === Text.AlignHCenter ? (action.width - width) / 2 : 0)
       y: (action.height - height) / 2
-      radius: root.radiusControl
-      // Fill, border and width come from the kit's control tokens, the same
-      // ones Ui/Button paints with, so an inline action and a header button
-      // are one look and a theme moves both. Only the padding stays tighter:
-      // these sit inside dotted rows, not on their own line.
-      color: Style.controlFill(false, actionMouse.containsMouse, action.color, Commons.Color.accent)
-      border.width: Style.controlBorderWidth(false, actionMouse.containsMouse)
-      border.color: Style.controlBorder(false, actionMouse.containsMouse, action.color, Commons.Color.accent)
+      radius: Style.space(3)
+      color: action.active ? Commons.Color.accent
+        : Qt.tint(Commons.Color.popups.background,
+                  Qt.alpha(root.bar.foreground, actionMouse.containsMouse ? 0.22 : 0.12))
+      border.width: 1
+      border.color: action.active ? Commons.Color.accent : Qt.alpha(root.bar.foreground, 0.4)
     }
 
     MouseArea {
@@ -7400,11 +7461,11 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     // One fixed card for every page: switching tabs must not resize the
-    // panel. Pages that need more room scroll inside it. It grows with the
-    // number of servers, each of which is a sheet on the Server page.
+    // panel. Pages that need more room scroll inside it. With several servers
+    // it is tall enough for two of their sheets; the others are scrolled to.
     contentWidth: fittedContentWidth(Style.space(380))
-    contentHeight: fittedContentHeight(Style.space(460 + 135 * Math.max(0, root.allStates.length - 1)),
-                                       Style.space(760))
+    contentHeight: fittedContentHeight(Style.space(root.allStates.length > 1 ? 560 : 460),
+                                       Style.space(600))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -8806,14 +8867,13 @@ Panel {
                     spacing: Style.space(6)
                     Item { Layout.fillWidth: true }
 
-                    Button {
-                      bordered: true
+                    PaperButton {
                       visible: instRow.isPrimary && root.backend === "llamacpp"
                       text: root.routerMode ? "Router: on" : "Router: off"
                       tooltipText: root.multiInstance
                         ? "Router mode serves every model from one process, so it runs as a single instance"
                         : "Serve every model in models.ini from one process"
-                      enabled: !root.running && !root.starting && !root.stopping
+                      able: !root.running && !root.starting && !root.stopping
                       onClicked: {
                         // routerMode lives in settings.json (loadSettings /
                         // flushSettings), not in the manifest -- it has no
@@ -8829,8 +8889,8 @@ Panel {
                     // The first server's Restart is also what applies a changed
                     // model or tuning: it waits for running requests, and
                     // pressed again while it waits it stops waiting (Force).
-                    Button {
-                      bordered: true
+                    PaperButton {
+                      primary: instRow.isPrimary && (root.configChanged || root.switching)
                       text: instRow.isPrimary && root.switching ? "Force" : "Restart"
                       tooltipText: !instRow.isPrimary
                         ? "Stop and start this instance with its current model and build"
@@ -8841,7 +8901,7 @@ Panel {
                                   (root.savesSlots ? ", the prompt cache is kept" : "") +
                                   "; clients are refused while it loads"
                                 : "Stop and start this server with its current model and tuning"))
-                      enabled: instRow.isPrimary
+                      able: instRow.isPrimary
                         ? (root.switching || (root.running && root.canStop && !root.stopping))
                         : (instRow.up && !instRow.pending && !!instRow.snap.canStop)
                       onClicked: {
@@ -8852,8 +8912,8 @@ Panel {
                       }
                     }
 
-                    Button {
-                      bordered: true
+                    PaperButton {
+                      primary: !instRow.up && !instRow.pending
                       text: instRow.isPrimary && root.takingOver ? "…"
                         : (instRow.isPrimary && root.canTakeOver ? "Take over"
                         : (instRow.up || instRow.snap.starting ? "Unload" : "Start"))
@@ -8862,7 +8922,7 @@ Panel {
                         : (instRow.snap.launchable || instRow.up
                             ? ""
                             : "Needs a model, a llama.cpp build, a free port and a systemd user session")
-                      enabled: instRow.isPrimary
+                      able: instRow.isPrimary
                         ? (!root.stopping && !root.takingOver &&
                            (root.canTakeOver || root.starting || !root.running || root.canStop))
                         // ownsUnit, not canStop: canStop requires `running`,
@@ -8912,18 +8972,16 @@ Panel {
                     onClicked: root.currentPage = root.pageNames.length - 1
                   }
                   Item { Layout.fillWidth: true }
-                  Button {
-                    bordered: true
+                  PaperButton {
                     text: "Restart"
                     tooltipText: "Stop and start the decision model with its current model and build"
-                    enabled: !!decisionSheet.snap.running && !!decisionSheet.snap.canStop &&
+                    able: !!decisionSheet.snap.running && !!decisionSheet.snap.canStop &&
                              !decisionSheet.snap.stopping
                     onClicked: { var r = root.decisionRunner(); if (r) r.restart() }
                   }
-                  Button {
-                    bordered: true
+                  PaperButton {
                     text: decisionSheet.snap.running || decisionSheet.snap.starting ? "Unload" : "Start"
-                    enabled: decisionSheet.snap.running || decisionSheet.snap.starting
+                    able: decisionSheet.snap.running || decisionSheet.snap.starting
                       ? !!decisionSheet.snap.ownsUnit && !decisionSheet.snap.stopping
                       : !!decisionSheet.snap.launchable
                     onClicked: root.toggleDecision()
@@ -9394,8 +9452,7 @@ Panel {
                 opacity: root.launchModel === "" ? 0.45 : 0.7
               }
 
-              Button {
-                bordered: true
+              PaperButton {
                 visible: root.hasProfile
                 text: "Reset"
                 tooltipText: "Drop this model's profile and go back to defaults"
@@ -9532,8 +9589,7 @@ Panel {
                 }
               }
 
-              Button {
-                bordered: true
+              PaperButton {
                 text: root.icons.remove
                 tooltipText: "Cancel"
                 onClicked: addParamOpen = false
@@ -11501,11 +11557,10 @@ Panel {
                     onChanged: function(v) { root.systemoneModel = v }
                   }
 
-                  Button {
-                    bordered: true
+                  PaperButton {
                     text: root.icons.refresh
                     tooltipText: root.systemoneScanning ? "Scanning…" : "Rescan for decision models"
-                    enabled: !root.systemoneScanning
+                    able: !root.systemoneScanning
                     onClicked: root.refreshSystemoneModels()
                   }
                 }
@@ -11568,21 +11623,19 @@ Panel {
                   spacing: Style.space(6)
                   Item { Layout.fillWidth: true }
 
-                  Button {
-                    bordered: true
+                  PaperButton {
                     text: "Restart"
                     tooltipText: "Stop and start the decision model with its current model and build"
-                    enabled: decisionCard.up && !decisionCard.pending && !!decisionCard.snap.canStop
+                    able: decisionCard.up && !decisionCard.pending && !!decisionCard.snap.canStop
                     onClicked: { var r = root.decisionRunner(); if (r) r.restart() }
                   }
 
-                  Button {
-                    bordered: true
+                  PaperButton {
                     text: decisionCard.up || decisionCard.starting ? "Unload" : "Start"
                     tooltipText: root.decisionState && root.decisionState.launchable
                       ? ""
                       : "Needs a decision model, a llama.cpp build, a free port and a systemd user session"
-                    enabled: root.decisionState
+                    able: root.decisionState
                       ? (root.decisionState.running || root.decisionState.starting
                           ? !!root.decisionState.ownsUnit && !root.decisionState.stopping
                           : !!root.decisionState.launchable)
