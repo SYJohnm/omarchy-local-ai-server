@@ -1312,6 +1312,19 @@ Panel {
 
   // Build choices for an extra instance, in the same shape and order as the
   // primary's picker.
+  // What the model list holds, for the tab of its sheet.
+  readonly property string modelCountLabel: {
+    var n = root.activeModelOptions.length
+    // "No models" during a first scan would be a false negative, not a count.
+    if (root.activeScanning && n === 0) return "Scanning…"
+    if (n === 0) return "No models"
+    var shown = root.modelRows.length
+    var capped = root.modelFilter !== "" && shown >= root.modelSearchLimit
+    return root.modelFilter !== ""
+      ? shown + (capped ? "+" : "") + " match" + (shown === 1 ? "" : "es") + " of " + n
+      : n + " model" + (n === 1 ? "" : "s")
+  }
+
   // ---- Whose tuning the Tuning page shows ----
   //
   // The first server's tuning is the live properties the page has always
@@ -2176,8 +2189,59 @@ Panel {
     }
   }
 
-  // One server as a sheet of paper: solid fill in the theme's colours, a hard
-  // offset shadow, an index tab naming the engine, then ruled rows -- one fact
+  // The look every block of the panel shares: a sheet of paper lying on the
+  // desk. Solid fill in the theme's colours, a hard offset shadow, an index tab
+  // on top. Fill the parent with it and put the content beside it; the shadow
+  // and the tab draw outside the parent, which leaves `lift` to the right and
+  // below and `tabRise` above.
+  component Paper: Item {
+    id: paper
+    property string tab: ""
+    property color tone: Commons.Color.accent
+    readonly property color ink: root.bar.foreground
+    readonly property color fill: Qt.tint(Commons.Color.popups.background, Qt.alpha(paper.ink, 0.06))
+    // A tab that does not call for attention: a stopped server's.
+    readonly property color quiet: Qt.tint(paper.fill, Qt.alpha(paper.ink, 0.45))
+    readonly property real lift: Style.space(3)
+    readonly property real tabRise: paper.tab !== "" ? paperTab.height - Style.space(3) : 0
+    anchors.fill: parent
+
+    Rectangle {
+      x: paper.lift; y: paper.lift
+      width: parent.width; height: parent.height
+      radius: paperBody.radius
+      color: Qt.alpha("#000000", 0.45)
+    }
+    Rectangle {
+      id: paperTab
+      visible: paper.tab !== ""
+      x: Style.space(12)
+      y: -height + Style.space(3)
+      width: paperTabText.implicitWidth + Style.space(16)
+      height: paperTabText.implicitHeight + Style.space(8)
+      radius: paperBody.radius
+      color: paper.tone
+      PanelText {
+        id: paperTabText
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: -Style.space(1)
+        text: paper.tab
+        font.pixelSize: root.fontSizeSmall
+        font.bold: true
+        color: Commons.Color.popups.background
+      }
+    }
+    Rectangle {
+      id: paperBody
+      anchors.fill: parent
+      radius: Style.space(3)
+      color: paper.fill
+      border.width: 1
+      border.color: Qt.alpha(paper.ink, 0.28)
+    }
+  }
+
+  // One server as a sheet: the engine on the tab, then ruled rows -- one fact
   // a line, label left, detail right. Children are laid out under the rows.
   component ServerSheet: Item {
     id: sheet
@@ -2196,48 +2260,19 @@ Panel {
     default property alias extras: sheetExtras.data
 
     readonly property color ink: root.bar.foreground
-    readonly property color paper: Qt.tint(Commons.Color.popups.background, Qt.alpha(sheet.ink, 0.06))
     readonly property color tone: sheet.snap.failed ? root.bar.urgent
-      : (sheet.up ? Commons.Color.accent : Qt.tint(sheet.paper, Qt.alpha(sheet.ink, 0.45)))
-    readonly property real lift: Style.space(3)
+      : (sheet.up ? Commons.Color.accent : sheetPaper.quiet)
 
     Layout.fillWidth: true
-    Layout.topMargin: sheetTab.height - Style.space(3)
-    Layout.rightMargin: sheet.lift
-    Layout.bottomMargin: sheet.lift
+    Layout.topMargin: sheetPaper.tabRise
+    Layout.rightMargin: sheetPaper.lift
+    Layout.bottomMargin: sheetPaper.lift
     implicitHeight: sheetCol.implicitHeight + Style.space(16)
 
-    Rectangle {
-      x: sheet.lift; y: sheet.lift
-      width: parent.width; height: parent.height
-      radius: sheetBody.radius
-      color: Qt.alpha("#000000", 0.45)
-    }
-    Rectangle {
-      id: sheetTab
-      x: Style.space(12)
-      y: -height + Style.space(3)
-      width: sheetTabText.implicitWidth + Style.space(16)
-      height: sheetTabText.implicitHeight + Style.space(8)
-      radius: sheetBody.radius
-      color: sheet.tone
-      PanelText {
-        id: sheetTabText
-        anchors.centerIn: parent
-        anchors.verticalCenterOffset: -Style.space(1)
-        text: (sheet.number !== "" ? sheet.number + " · " : "") + sheet.engine
-        font.pixelSize: root.fontSizeSmall
-        font.bold: true
-        color: Commons.Color.popups.background
-      }
-    }
-    Rectangle {
-      id: sheetBody
-      anchors.fill: parent
-      radius: Style.space(3)
-      color: sheet.paper
-      border.width: 1
-      border.color: Qt.alpha(sheet.ink, 0.28)
+    Paper {
+      id: sheetPaper
+      tone: sheet.tone
+      tab: (sheet.number !== "" ? sheet.number + " · " : "") + sheet.engine
     }
 
     ColumnLayout {
@@ -9070,16 +9105,23 @@ Panel {
                 }
               }
 
-              Rectangle {
+              Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                radius: root.radiusSurface
-                color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.035)
+                Layout.topMargin: modelPaper.tabRise + Style.space(2)
+                Layout.rightMargin: modelPaper.lift
+                Layout.bottomMargin: modelPaper.lift
+
+                Paper {
+                  id: modelPaper
+                  tab: root.modelCountLabel
+                  tone: root.activeModelOptions.length > 0 ? Commons.Color.accent : modelPaper.quiet
+                }
 
                 Flickable {
                   id: modelFlick
                   anchors.fill: parent
-                  anchors.margins: 2
+                  anchors.margins: Style.space(4)
                   clip: true
                   contentWidth: width
                   contentHeight: modelColumn.implicitHeight
@@ -9232,27 +9274,6 @@ Panel {
               wrapMode: Text.WordWrap
             }
 
-            PanelText {
-              Layout.fillWidth: true
-              text: {
-                // The Rescan action already says "Scanning…" while it runs; this
-                // line keeps counting, and speaks for the scan only when it has
-                // nothing of its own to report -- "No models available" during a
-                // first scan is a false negative, not a count.
-                var n = root.activeModelOptions.length
-                if (root.activeScanning && n === 0) return "Scanning…"
-                if (n === 0) return "No models available"
-                var shown = root.modelRows.length
-                var capped = root.modelFilter !== "" && shown >= root.modelSearchLimit
-                return root.modelFilter !== ""
-                  ? shown + (capped ? "+" : "") + " match" + (shown === 1 ? "" : "es") + " of " + n
-                  : n + " model" + (n === 1 ? "" : "s") + " available"
-              }
-              opacity: 0.5
-              wrapMode: Text.WordWrap
-              font.pixelSize: root.fontSizeSmall
-            }
-
           }
 
           // Tuning ------------------------------------------------------
@@ -9286,10 +9307,16 @@ Panel {
             }
 
             // An extra instance: its model's profile, a field a row.
-            ColumnLayout {
+            Item {
               Layout.fillWidth: true
               Layout.fillHeight: true
+              Layout.rightMargin: tunePaper.lift
+              Layout.bottomMargin: tunePaper.lift
               visible: root.tuneIndex !== 0
+              Paper { id: tunePaper }
+            ColumnLayout {
+              anchors.fill: parent
+              anchors.margins: Style.space(8)
               spacing: Style.space(2)
 
               WordText {
@@ -9332,12 +9359,21 @@ Panel {
               }
               Item { Layout.fillHeight: true }
             }
+            }
 
             // The first server: the page as it always was (not re-indented).
-            ColumnLayout {
+            Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.rightMargin: profilePaper.lift
+            Layout.bottomMargin: profilePaper.lift
             visible: root.tuneIndex === 0
+            Paper { id: profilePaper }
+            ColumnLayout {
+            anchors.fill: parent
+            // Narrow margins: the rows were laid out for the full width.
+            anchors.margins: Style.space(3)
+            anchors.topMargin: Style.space(6)
             spacing: Style.space(6)
 
             // Whose values these are. Without it the page is ambiguous the
@@ -11388,6 +11424,7 @@ Panel {
 
           }
           }
+          }
 
           // Decision ----------------------------------------------------
           // Its own page, and only while the companion is enabled. It has
@@ -11401,79 +11438,42 @@ Panel {
 
             // Every other page leads with one of these, and a page that opens
             // straight onto a card does not read as part of the set.
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(6)
-
-              PanelText {
-                text: "Companion"
-                font.pixelSize: root.fontSizeSmall
-                opacity: 0.6
-                font.bold: true
-              }
-
-              Item { Layout.fillWidth: true }
-
-              PanelText {
-                text: root.decisionState ? Instances.stateLabel(root.decisionState) : "stopped"
-                color: root.decisionState && root.decisionState.running
-                  ? Commons.Color.accent : root.bar.foreground
-                opacity: root.decisionState && root.decisionState.running ? 0.9 : 0.45
-                font.pixelSize: root.fontSizeSmall
-                font.features: root.tabularFigures
-              }
-            }
-
-            Rectangle {
+            Item {
               id: decisionCard
               Layout.fillWidth: true
+              Layout.topMargin: decisionPaper.tabRise + Style.space(2)
+              Layout.rightMargin: decisionPaper.lift
+              Layout.bottomMargin: decisionPaper.lift
               visible: root.decisionEnabled
-              implicitHeight: decisionCol.implicitHeight + Style.space(8)
-              radius: root.radiusSurface
+              implicitHeight: decisionCol.implicitHeight + Style.space(16)
+              Paper {
+                id: decisionPaper
+                tab: "System One"
+                tone: decisionCard.up ? Commons.Color.accent : decisionPaper.quiet
+              }
               readonly property var snap: root.decisionState
               readonly property bool up: !!(decisionCard.snap && decisionCard.snap.running)
               readonly property bool pending:
                 !!(decisionCard.snap && (decisionCard.snap.starting || decisionCard.snap.stopping))
               readonly property bool starting: !!(decisionCard.snap && decisionCard.snap.starting)
-              color: Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.03)
-              border.color: decisionCard.up
-                ? Qt.rgba(Commons.Color.accent.r, Commons.Color.accent.g, Commons.Color.accent.b, 0.25)
-                : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.08)
-              border.width: 1
 
               ColumnLayout {
                 id: decisionCol
                 anchors.fill: parent
-                anchors.margins: Style.space(6)
+                anchors.margins: Style.space(8)
                 spacing: Style.space(4)
 
                 RowLayout {
                   Layout.fillWidth: true
                   spacing: Style.space(6)
 
-                  Rectangle {
-                    width: 8
-                    height: 8
-                    radius: width / 2
-                    color: decisionCard.up
-                      ? Commons.Color.accent
-                      : (decisionCard.pending
-                          ? Commons.Color.urgent
-                          : Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.25))
-                  }
-
-                  PanelText {
-                    text: "System One"
+                  // The tab names the engine; the title is what it serves.
+                  WordText {
+                    Layout.fillWidth: true
+                    full: root.systemoneModel !== "" ? Model.shortName(root.systemoneModel) : "No model selected"
                     font.bold: true
+                    opacity: decisionCard.up ? 1.0 : 0.6
                   }
-
-                  PanelText {
-                    text: ":" + root.systemonePort
-                    opacity: 0.5
-                    font.pixelSize: root.fontSizeSmall
-                  }
-
-                  Item { Layout.fillWidth: true }
 
                   PanelText {
                     text: root.decisionState ? Instances.stateLabel(root.decisionState) : "stopped"
@@ -11567,6 +11567,14 @@ Panel {
                   Layout.fillWidth: true
                   spacing: Style.space(6)
                   Item { Layout.fillWidth: true }
+
+                  Button {
+                    bordered: true
+                    text: "Restart"
+                    tooltipText: "Stop and start the decision model with its current model and build"
+                    enabled: decisionCard.up && !decisionCard.pending && !!decisionCard.snap.canStop
+                    onClicked: { var r = root.decisionRunner(); if (r) r.restart() }
+                  }
 
                   Button {
                     bordered: true
