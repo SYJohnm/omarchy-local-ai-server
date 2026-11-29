@@ -7462,7 +7462,7 @@ Panel {
     // panel. Pages that need more room scroll inside it. With several servers
     // it is tall enough for two of their sheets; the others are scrolled to.
     contentWidth: fittedContentWidth(Style.space(380))
-    contentHeight: fittedContentHeight(Style.space(root.allStates.length > 1 ? 560 : 460),
+    contentHeight: fittedContentHeight(Style.space(root.instanceStates.length > 1 ? 560 : 460),
                                        Style.space(600))
 
     PanelKeyCatcher {
@@ -8682,9 +8682,9 @@ Panel {
                 }
 
                 PanelText {
-                  // Counted over the same list on both sides, the decision model included.
-                  visible: root.allStates.length > 1
-                  text: root.instancesRunning + "/" + root.allStates.length + " up" +
+                  // The servers on this page; the decision model has its own.
+                  visible: root.instanceStates.length > 1
+                  text: Instances.runningCount(root.instanceStates) + "/" + root.instanceStates.length + " up" +
                         (root.aggregateRate > 0 ? " · " + root.aggregateRate.toFixed(1) + " t/s" : "")
                   color: root.anyInstanceRunning ? Commons.Color.accent : root.bar.foreground
                   opacity: root.anyInstanceRunning ? 0.9 : 0.45
@@ -8879,40 +8879,6 @@ Panel {
                     maximumLineCount: 2
                     elide: Text.ElideRight
                     font.pixelSize: root.fontSizeSmall
-                  }
-                }
-              }
-
-              // The decision model is a server too: same sheet, read-only here.
-              ServerSheet {
-                id: decisionSheet
-                visible: root.decisionEnabled && !!root.decisionState
-                snap: root.decisionState || ({})
-                engine: "System One"
-                title: snap.model ? Model.shortName(snap.model) : "No model selected"
-
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(6)
-
-                  TextAction {
-                    text: "Decision page ›"
-                    onClicked: root.currentPage = root.pageNames.length - 1
-                  }
-                  Item { Layout.fillWidth: true }
-                  PaperButton {
-                    text: "Restart"
-                    tooltipText: "Stop and start the decision model with its current model and build"
-                    able: !!decisionSheet.snap.running && !!decisionSheet.snap.canStop &&
-                             !decisionSheet.snap.stopping
-                    onClicked: { var r = root.decisionRunner(); if (r) r.restart() }
-                  }
-                  PaperButton {
-                    text: decisionSheet.snap.running || decisionSheet.snap.starting ? "Unload" : "Start"
-                    able: decisionSheet.snap.running || decisionSheet.snap.starting
-                      ? !!decisionSheet.snap.ownsUnit && !decisionSheet.snap.stopping
-                      : !!decisionSheet.snap.launchable
-                    onClicked: root.toggleDecision()
                   }
                 }
               }
@@ -9262,7 +9228,7 @@ Panel {
             // A Flow: with many instances the tabs take a second line.
             Flow {
               Layout.fillWidth: true
-              visible: root.multiInstance || root.decisionEnabled
+              visible: root.multiInstance
               spacing: Style.space(4)
 
               Repeater {
@@ -9273,12 +9239,6 @@ Panel {
                   text: index + " · " + Backends.get(Instances.backendOf(root.backend, index)).label
                   onClicked: root.tuningTarget = index
                 }
-              }
-              IndexTab {
-                visible: root.decisionEnabled
-                text: "System One"
-                tooltip: "The decision model is tuned on its own page"
-                onClicked: root.currentPage = root.pageNames.length - 1
               }
             }
 
@@ -11369,6 +11329,20 @@ Panel {
                   value: root.systemoneCtx
                   inputValidator: IntValidator { bottom: 0; top: 1048576 }
                   onCommitted: function(committedText) { root.systemoneCtx = committedText }
+                }
+
+                // What its process measures, as on a server's sheet (the address is above).
+                Repeater {
+                  model: Instances.facts(decisionCard.snap || {},
+                                         decisionCard.snap ? root.serverStats[String(decisionCard.snap.port)] || null : null,
+                                         0, root.host)
+                           .filter(function(r) { return r.label !== "Address" && r.label !== "Build" })
+                  delegate: ValueRow {
+                    required property var modelData
+                    editable: false
+                    label: modelData.label === "Context" ? "Context in use" : modelData.label
+                    value: modelData.detail
+                  }
                 }
 
                 RowLayout {
