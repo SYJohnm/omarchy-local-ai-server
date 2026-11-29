@@ -7309,7 +7309,7 @@ Panel {
     // panel. Pages that need more room scroll inside it. It grows with the
     // number of servers, each of which is a sheet on the Server page.
     contentWidth: fittedContentWidth(Style.space(380))
-    contentHeight: fittedContentHeight(Style.space(460 + 120 * Math.max(0, root.allStates.length - 1)),
+    contentHeight: fittedContentHeight(Style.space(460 + 135 * Math.max(0, root.allStates.length - 1)),
                                        Style.space(760))
 
     PanelKeyCatcher {
@@ -8592,6 +8592,11 @@ Panel {
             contentHeight: serverPage.implicitHeight
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            // Opens at the top: a position kept from last time hides the header.
+            Connections {
+              target: root
+              function onOpenedChanged() { if (root.opened) serverFlick.contentY = 0 }
+            }
 
           ColumnLayout {
             id: serverPage
@@ -8856,14 +8861,6 @@ Panel {
               wrapMode: Text.WordWrap
             }
             Item { Layout.fillHeight: true }
-
-            PanelText {
-              Layout.fillWidth: true
-              text: root.hardwareSummary !== "" ? root.hardwareSummary : "Detecting hardware…"
-              opacity: 0.6
-              wrapMode: Text.WordWrap
-              font.features: root.tabularFigures
-            }
 
             PanelText {
               Layout.fillWidth: true
