@@ -340,8 +340,8 @@ test("a server's sheet is filled from what its process measures", () => {
   assert.strictEqual(Instances.engineName("python3.13", "PolyStrata"), "PolyStrata")
 
   const inst = { port: 8080, running: true, adopted: true, ownsUnit: true, tokensPerSec: 0 }
-  assert.deepStrictEqual(Instances.facts(inst, stats["8080"], 12.34), [
-    { label: "Port", detail: "8080 · adopted" },
+  assert.deepStrictEqual(Instances.facts(inst, stats["8080"], 12.34, "127.0.0.1"), [
+    { label: "Address", detail: "127.0.0.1:8080 · adopted" },
     { label: "Runs on", detail: "GPU + CPU" },
     { label: "Memory", detail: "6.0 GB VRAM · 1.2 GB RAM" },
     { label: "Context", detail: "65,536 tokens" },
@@ -349,7 +349,7 @@ test("a server's sheet is filled from what its process measures", () => {
   ])
   // Stopped: only what the settings know.
   assert.deepStrictEqual(Instances.facts({ port: 8082, build: "b12602" }, stats["8082"], 5),
-    [{ label: "Port", detail: "8082" }, { label: "Build", detail: "b12602" }])
+    [{ label: "Address", detail: "8082" }, { label: "Build", detail: "b12602" }])
 })
 
 test("placement reads the VRAM a process holds against its model file", () => {

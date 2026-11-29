@@ -923,3 +923,20 @@ test("shortName keeps a model's family, size and quantisation", () => {
   assert.strictEqual(short("/x/gpt-oss-20b-F16.gguf"), "gpt-oss-20b F16")
   assert.strictEqual(short("/x/mystery-model.gguf"), "mystery-model")
 })
+
+test("cutAtWord never breaks a word that has room to end", () => {
+  const cut = require("../Model.js").cutAtWord
+  assert.strictEqual(cut("Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive", 30), "Qwen3.6-35B-A3B-Uncensored…")
+  assert.strictEqual(cut("the build picked above", 20), "the build picked…")
+  assert.strictEqual(cut("short", 20), "short")
+  assert.strictEqual(cut("the build picked above", 17), "the build picked…")
+  // One long word: nothing to cut at, so it is cut where it stands.
+  assert.strictEqual(cut("Supercalifragilistic", 10), "Supercali…")
+})
+
+test("leafLabel drops the folder's name from the files inside it", () => {
+  const leaf = require("../Model.js").leafLabel
+  assert.strictEqual(leaf("Qwen3.6-35B-A3B-IQ3_M", "/m/Qwen3.6-35B-A3B/Qwen3.6-35B-A3B-IQ3_M.gguf"), "IQ3_M")
+  assert.strictEqual(leaf("LFM3-1.7B-Q4_K_M", "/m/LFM3-1.7B-GGUF/LFM3-1.7B-Q4_K_M.gguf"), "LFM3-1.7B-Q4_K_M")
+  assert.strictEqual(leaf("model", "/m/model/model.gguf"), "model")
+})

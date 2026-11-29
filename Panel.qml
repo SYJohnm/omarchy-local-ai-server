@@ -2240,7 +2240,7 @@ Panel {
       }
 
       Repeater {
-        model: Instances.facts(sheet.snap, sheet.stat, sheet.lastRate)
+        model: Instances.facts(sheet.snap, sheet.stat, sheet.lastRate, root.host)
         delegate: ColumnLayout {
           id: factRow
           required property var modelData
@@ -2287,6 +2287,18 @@ Panel {
     font.pixelSize: root.fontSize
   }
 
+  // Text that is cut at the end of a word when it does not fit `room`, never
+  // inside one. `room` is the width when the layout sets it (fillWidth); a
+  // text sized by its own content must be told how much it may take.
+  component WordText: PanelText {
+    id: wordText
+    property string full: ""
+    property real room: wordText.width
+    FontMetrics { id: wordMetrics; font: wordText.font }
+    text: Model.cutAtWord(wordText.full, Math.floor(wordText.room / wordMetrics.averageCharacterWidth))
+    elide: Text.ElideRight
+  }
+
   component ValueRow: Rectangle {
     id: vrow
     property string label: ""
@@ -2326,11 +2338,11 @@ Panel {
         opacity: 0.15
         elide: Text.ElideRight
       }
-      PanelText {
-        text: vrow.value !== "" ? vrow.value : vrow.hint
+      WordText {
+        full: vrow.value !== "" ? vrow.value : vrow.hint
         opacity: vrow.value !== "" ? 0.45 : 0.25
-        elide: Text.ElideRight
-        Layout.maximumWidth: Style.space(150)
+        room: vrow.width * 0.6
+        Layout.maximumWidth: room
         font.pixelSize: root.fontSizeSmall
         font.features: root.tabularFigures
       }
@@ -7737,6 +7749,260 @@ Panel {
                 capabilityProbe.running = true
               }
             }
+
+            // The address every server is allocated from, and what happens
+            // around a start. These sat on the Server page, under the sheets.
+            Rectangle {
+              id: endpointRow
+              Layout.fillWidth: true
+              implicitHeight: root.rowHeight
+              radius: root.radiusControl
+              property bool editing: false
+              color: endpointHover.containsMouse
+                ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
+                : "transparent"
+
+              RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Style.space(4)
+                anchors.rightMargin: Style.space(4)
+                spacing: Style.space(4)
+                visible: !endpointRow.editing
+
+                PanelText {
+                  text: "host:port"
+                  opacity: 0.85
+                }
+
+                PanelText {
+                  Layout.fillWidth: true
+                  text: root.leaderDots
+                  opacity: 0.15
+                  elide: Text.ElideRight
+                }
+
+                PanelText {
+                  text: root.host + ":" + root.port
+                  opacity: (root.anyInstanceRunning || root.starting) ? 0.45 : 0.85
+                }
+              }
+
+              TextField {
+                id: endpointEdit
+                anchors.fill: parent
+                anchors.leftMargin: Style.space(4)
+                anchors.rightMargin: Style.space(4)
+                visible: endpointRow.editing
+                text: root.host + ":" + root.port
+                placeholderText: "127.0.0.1:8080"
+                onEditingFinished: {
+                  var value = String(text).trim()
+                  // Split on the last colon: an IPv6 literal is bracketed,
+                  // so the port is always what follows the final one.
+                  var cut = value.lastIndexOf(":")
+                  if (cut > 0) {
+                    var address = value.slice(0, cut).trim()
+                    var portText = value.slice(cut + 1).trim()
+                    var port = parseInt(portText, 10)
+                    if (address !== "" && isFinite(port) && port >= 1 && port <= 65535) {
+                      root.host = address
+                      root.setPort(String(port))
+                    }
+                  }
+                  endpointRow.editing = false
+                }
+                Keys.onEscapePressed: endpointRow.editing = false
+              }
+
+              MouseArea {
+                id: endpointHover
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                visible: !endpointRow.editing
+                // This is the port base every index is allocated from, so a
+                // running extra instance locks it too -- moving it would
+                // leave that server listening on a port the page no longer
+                // watches.
+                enabled: !root.anyInstanceRunning && !root.starting
+                onClicked: {
+                  endpointRow.editing = true
+                  endpointEdit.text = root.host + ":" + root.port
+                  endpointEdit.forceActiveFocus()
+                }
+              }
+              PanelToolTip {
+                visible: endpointHover.containsMouse
+                text: root.anyInstanceRunning || root.starting
+                  ? "Stop every instance to change the endpoint — it is the port base they are allocated from."
+                  : "Address the server listens on — host:port, e.g. 127.0.0.1:8080. Extra instances take the ports above it."
+              }
+            }
+
+            // llama-server runs without an API key here, so an endpoint off
+            // loopback serves the model -- and its slot save/restore API -- to
+            // anyone who can reach the port.
+            PanelText {
+              Layout.fillWidth: true
+              visible: !/^(127\.|localhost$|\[::1\]$|::1$)/.test(String(root.host).trim())
+              text: root.icons.warning + " " + root.host + " is reachable from other machines, and the server has no API key. " +
+                    "Use 127.0.0.1 unless you mean to share it."
+              color: root.bar.urgent
+              wrapMode: Text.WordWrap
+            }
+
+            // What is actually locked while a server runs. Switching backend
+            // is not: requestBackend stops the running server, saving its
+            // prompt cache, and starts the new one once its model resolves.
+            // The page used to say "stop the server to change backend, build
+            // or endpoint", which had been wrong since that path landed.
+            PanelText {
+              Layout.fillWidth: true
+              visible: root.running || root.starting
+              text: "Build and endpoint change on the next start. Switching backend " +
+                    "stops this server first, then starts the new one."
+              opacity: 0.5
+              wrapMode: Text.WordWrap
+            }
+
+
+            // Same dotted row as the tuning page, so the one switch on this
+            // page does not read as a different kind of control.
+            Rectangle {
+              Layout.fillWidth: true
+              implicitHeight: root.rowHeight
+              radius: root.radiusControl
+              visible: Backends.supports(root.backend, "slotKv")
+              color: kvPersistenceHover.hovered
+                ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
+                : "transparent"
+
+              RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Style.space(4)
+                anchors.rightMargin: Style.space(4)
+                spacing: Style.space(4)
+
+                PanelText {
+                  text: "Keep prompt cache"
+                  opacity: 0.85
+                }
+                PanelText {
+                  Layout.fillWidth: true
+                  text: root.leaderDots
+                  opacity: 0.15
+                  elide: Text.ElideRight
+                }
+                PanelText {
+                  text: root.kvPersistence ? "on" : "off"
+                  opacity: root.kvPersistence ? 0.85 : 0.45
+                }
+              }
+
+              HoverHandler { id: kvPersistenceHover; cursorShape: Qt.PointingHandCursor }
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.kvPersistence = !root.kvPersistence
+              }
+              PanelToolTip {
+                visible: kvPersistenceHover.hovered
+                fontSize: root.fontSize
+                text: "Save the prompt (KV) cache on stop, restart and when idle; restore it at start"
+              }
+            }
+
+            Rectangle {
+              Layout.fillWidth: true
+              implicitHeight: root.rowHeight
+              radius: root.radiusControl
+              color: startOnLoginHover.hovered
+                ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
+                : "transparent"
+
+              RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Style.space(4)
+                anchors.rightMargin: Style.space(4)
+                spacing: Style.space(4)
+
+                PanelText {
+                  text: "Start on login"
+                  opacity: 0.85
+                }
+                PanelText {
+                  Layout.fillWidth: true
+                  text: root.leaderDots
+                  opacity: 0.15
+                  elide: Text.ElideRight
+                }
+                PanelText {
+                  text: root.startOnLogin ? "on" : "off"
+                  opacity: root.startOnLogin ? 0.85 : 0.45
+                }
+              }
+
+              HoverHandler { id: startOnLoginHover; cursorShape: Qt.PointingHandCursor }
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.startOnLogin = !root.startOnLogin
+              }
+              PanelToolTip {
+                visible: startOnLoginHover.hovered
+                fontSize: root.fontSize
+                text: root.routerMode && root.backend === "llamacpp"
+                  ? "Start the router automatically when the shell starts, a few seconds in"
+                  : "Start this server automatically when the shell starts, a few seconds in"
+              }
+            }
+            // Decision model (System One) --------------------------------
+            //
+            // A companion, not a backend. It answers typed decisions on its
+            // own port, costs almost no VRAM, and is most useful while a chat
+            // model is loaded -- so choosing it used to stop the chat server,
+            // which was backwards. It also wants a current llama.cpp, which is
+            // exactly what a user running an older optimised fork for chat
+            // does not have, so it picks its own build.
+            Item { Layout.fillWidth: true; Layout.preferredHeight: Style.space(4) }
+
+            ColumnLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(4)
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(6)
+
+                PanelText {
+                  text: "Decision model"
+                  font.pixelSize: root.fontSizeSmall
+                  opacity: 0.6
+                  font.bold: true
+                }
+
+                Item { Layout.fillWidth: true }
+
+                PanelText {
+                  text: root.decisionEnabled ? "on" : "off"
+                  opacity: root.decisionEnabled ? 0.85 : 0.45
+                  font.pixelSize: root.fontSizeSmall
+                  MouseArea {
+                    anchors.fill: parent
+                    anchors.margins: -Style.space(4)
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.decisionEnabled = !root.decisionEnabled
+                  }
+                }
+                HoverHandler { id: decisionToggleHover }
+                PanelToolTip {
+                  visible: decisionToggleHover.hovered
+                  text: "Run a System One decision model alongside the chat server, " +
+                        "on its own port and its own llama.cpp build. Turning it off stops it."
+                }
+              }
+
+            }
           }
 
           // Models section ----------------------------------------------
@@ -8571,294 +8837,6 @@ Panel {
               }
             }
 
-            // Backend section -----------------------------------------------
-            // Backend and endpoint. Same shape as the tuning rows: a label,
-            // a dotted leader, and the value the next start will use. Clicking
-            // the row is what changes it, which keeps two controls out of a
-            // page that already has enough of them.
-            ColumnLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(2)
-
-              Rectangle {
-                id: backendRow
-                Layout.fillWidth: true
-                implicitHeight: root.rowHeight
-                radius: root.radiusControl
-                color: backendHover.containsMouse
-                  ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
-                  : "transparent"
-
-                RowLayout {
-                  anchors.fill: parent
-                  anchors.leftMargin: Style.space(4)
-                  anchors.rightMargin: Style.space(4)
-                  spacing: Style.space(4)
-
-                  PanelText {
-                    text: "Backend"
-                    opacity: 0.85
-                  }
-
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
-
-                  PanelText {
-                    text: root.backendSpec.label
-                    opacity: 0.85
-                  }
-                }
-
-                MouseArea {
-                  id: backendHover
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  // Switching while running is allowed now: requestBackend
-                  // stops the current server first, then starts the new one.
-                  enabled: !root.stopping
-                  onClicked: backendPopup.open()
-                }
-                PanelToolTip {
-                  visible: backendHover.containsMouse
-                  text: root.running || root.starting
-                    ? "Switch backend — the running server is stopped first, then the new one starts."
-                    : "The inference server this widget launches."
-                }
-
-                RowPopup {
-                  id: backendPopup
-                  desiredWidth: 280
-                  height: backendPopupCol.implicitHeight + 16
-                  ColumnLayout {
-                    id: backendPopupCol
-                    width: parent.width
-                    spacing: 6
-                    Dropdown {
-                      Layout.fillWidth: true
-                      showLabel: false
-                      options: root.installedBackends.map(function(b) { return { value: b.id, label: b.label } })
-                      value: root.backend
-                      onChanged: function(v) {
-                        root.requestBackend(v)
-                        backendPopup.close()
-                      }
-                    }
-                  }
-                }
-              }
-
-              Rectangle {
-                id: endpointRow
-                Layout.fillWidth: true
-                implicitHeight: root.rowHeight
-                radius: root.radiusControl
-                property bool editing: false
-                color: endpointHover.containsMouse
-                  ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
-                  : "transparent"
-
-                RowLayout {
-                  anchors.fill: parent
-                  anchors.leftMargin: Style.space(4)
-                  anchors.rightMargin: Style.space(4)
-                  spacing: Style.space(4)
-                  visible: !endpointRow.editing
-
-                  PanelText {
-                    text: "host:port"
-                    opacity: 0.85
-                  }
-
-                  PanelText {
-                    Layout.fillWidth: true
-                    text: root.leaderDots
-                    opacity: 0.15
-                    elide: Text.ElideRight
-                  }
-
-                  PanelText {
-                    text: root.host + ":" + root.port
-                    opacity: (root.anyInstanceRunning || root.starting) ? 0.45 : 0.85
-                  }
-                }
-
-                TextField {
-                  id: endpointEdit
-                  anchors.fill: parent
-                  anchors.leftMargin: Style.space(4)
-                  anchors.rightMargin: Style.space(4)
-                  visible: endpointRow.editing
-                  text: root.host + ":" + root.port
-                  placeholderText: "127.0.0.1:8080"
-                  onEditingFinished: {
-                    var value = String(text).trim()
-                    // Split on the last colon: an IPv6 literal is bracketed,
-                    // so the port is always what follows the final one.
-                    var cut = value.lastIndexOf(":")
-                    if (cut > 0) {
-                      var address = value.slice(0, cut).trim()
-                      var portText = value.slice(cut + 1).trim()
-                      var port = parseInt(portText, 10)
-                      if (address !== "" && isFinite(port) && port >= 1 && port <= 65535) {
-                        root.host = address
-                        root.setPort(String(port))
-                      }
-                    }
-                    endpointRow.editing = false
-                  }
-                  Keys.onEscapePressed: endpointRow.editing = false
-                }
-
-                MouseArea {
-                  id: endpointHover
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
-                  visible: !endpointRow.editing
-                  // This is the port base every index is allocated from, so a
-                  // running extra instance locks it too -- moving it would
-                  // leave that server listening on a port the page no longer
-                  // watches.
-                  enabled: !root.anyInstanceRunning && !root.starting
-                  onClicked: {
-                    endpointRow.editing = true
-                    endpointEdit.text = root.host + ":" + root.port
-                    endpointEdit.forceActiveFocus()
-                  }
-                }
-                PanelToolTip {
-                  visible: endpointHover.containsMouse
-                  text: root.anyInstanceRunning || root.starting
-                    ? "Stop every instance to change the endpoint — it is the port base they are allocated from."
-                    : "Address the server listens on — host:port, e.g. 127.0.0.1:8080. Extra instances take the ports above it."
-                }
-              }
-            }
-
-
-            // llama-server runs without an API key here, so an endpoint off
-            // loopback serves the model -- and its slot save/restore API -- to
-            // anyone who can reach the port.
-            PanelText {
-              Layout.fillWidth: true
-              visible: !/^(127\.|localhost$|\[::1\]$|::1$)/.test(String(root.host).trim())
-              text: root.icons.warning + " " + root.host + " is reachable from other machines, and the server has no API key. " +
-                    "Use 127.0.0.1 unless you mean to share it."
-              color: root.bar.urgent
-              wrapMode: Text.WordWrap
-            }
-
-            // What is actually locked while a server runs. Switching backend
-            // is not: requestBackend stops the running server, saving its
-            // prompt cache, and starts the new one once its model resolves.
-            // The page used to say "stop the server to change backend, build
-            // or endpoint", which had been wrong since that path landed.
-            PanelText {
-              Layout.fillWidth: true
-              visible: root.running || root.starting
-              text: "Build and endpoint change on the next start. Switching backend " +
-                    "stops this server first, then starts the new one."
-              opacity: 0.5
-              wrapMode: Text.WordWrap
-            }
-
-
-            // Same dotted row as the tuning page, so the one switch on this
-            // page does not read as a different kind of control.
-            Rectangle {
-              Layout.fillWidth: true
-              implicitHeight: root.rowHeight
-              radius: root.radiusControl
-              visible: Backends.supports(root.backend, "slotKv")
-              color: kvPersistenceHover.hovered
-                ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
-                : "transparent"
-
-              RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: Style.space(4)
-                anchors.rightMargin: Style.space(4)
-                spacing: Style.space(4)
-
-                PanelText {
-                  text: "Keep prompt cache"
-                  opacity: 0.85
-                }
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
-                PanelText {
-                  text: root.kvPersistence ? "on" : "off"
-                  opacity: root.kvPersistence ? 0.85 : 0.45
-                }
-              }
-
-              HoverHandler { id: kvPersistenceHover; cursorShape: Qt.PointingHandCursor }
-              MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.kvPersistence = !root.kvPersistence
-              }
-              PanelToolTip {
-                visible: kvPersistenceHover.hovered
-                fontSize: root.fontSize
-                text: "Save the prompt (KV) cache on stop, restart and when idle; restore it at start"
-              }
-            }
-
-            Rectangle {
-              Layout.fillWidth: true
-              implicitHeight: root.rowHeight
-              radius: root.radiusControl
-              color: startOnLoginHover.hovered
-                ? Qt.rgba(root.bar.foreground.r, root.bar.foreground.g, root.bar.foreground.b, 0.04)
-                : "transparent"
-
-              RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: Style.space(4)
-                anchors.rightMargin: Style.space(4)
-                spacing: Style.space(4)
-
-                PanelText {
-                  text: "Start on login"
-                  opacity: 0.85
-                }
-                PanelText {
-                  Layout.fillWidth: true
-                  text: root.leaderDots
-                  opacity: 0.15
-                  elide: Text.ElideRight
-                }
-                PanelText {
-                  text: root.startOnLogin ? "on" : "off"
-                  opacity: root.startOnLogin ? 0.85 : 0.45
-                }
-              }
-
-              HoverHandler { id: startOnLoginHover; cursorShape: Qt.PointingHandCursor }
-              MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.startOnLogin = !root.startOnLogin
-              }
-              PanelToolTip {
-                visible: startOnLoginHover.hovered
-                fontSize: root.fontSize
-                text: root.routerMode && root.backend === "llamacpp"
-                  ? "Start the router automatically when the shell starts, a few seconds in"
-                  : "Start this server automatically when the shell starts, a few seconds in"
-              }
-            }
-
             PanelText {
               Layout.fillWidth: true
               visible: root.canTakeOver
@@ -8877,54 +8855,6 @@ Panel {
               opacity: 0.5
               wrapMode: Text.WordWrap
             }
-            // Decision model (System One) --------------------------------
-            //
-            // A companion, not a backend. It answers typed decisions on its
-            // own port, costs almost no VRAM, and is most useful while a chat
-            // model is loaded -- so choosing it used to stop the chat server,
-            // which was backwards. It also wants a current llama.cpp, which is
-            // exactly what a user running an older optimised fork for chat
-            // does not have, so it picks its own build.
-            Item { Layout.fillWidth: true; Layout.preferredHeight: Style.space(4) }
-
-            ColumnLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(4)
-
-              RowLayout {
-                Layout.fillWidth: true
-                spacing: Style.space(6)
-
-                PanelText {
-                  text: "Decision model"
-                  font.pixelSize: root.fontSizeSmall
-                  opacity: 0.6
-                  font.bold: true
-                }
-
-                Item { Layout.fillWidth: true }
-
-                PanelText {
-                  text: root.decisionEnabled ? "on" : "off"
-                  opacity: root.decisionEnabled ? 0.85 : 0.45
-                  font.pixelSize: root.fontSizeSmall
-                  MouseArea {
-                    anchors.fill: parent
-                    anchors.margins: -Style.space(4)
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: root.decisionEnabled = !root.decisionEnabled
-                  }
-                }
-                HoverHandler { id: decisionToggleHover }
-                PanelToolTip {
-                  visible: decisionToggleHover.hovered
-                  text: "Run a System One decision model alongside the chat server, " +
-                        "on its own port and its own llama.cpp build. Turning it off stops it."
-                }
-              }
-
-            }
-
             Item { Layout.fillHeight: true }
 
             PanelText {
@@ -8981,13 +8911,16 @@ Panel {
                   elide: Text.ElideRight
                 }
 
-                PanelText {
-                  Layout.maximumWidth: modelRow.width * 0.72
-                  text: root.selectedModelLabel !== ""
-                        ? root.selectedModelLabel
+                WordText {
+                  room: modelRow.width * 0.72
+                  Layout.maximumWidth: room
+                  // A GGUF is named by its family, size and quantisation; the
+                  // tooltip has the whole path.
+                  full: root.selectedModelLabel !== ""
+                        ? (/\.gguf$/i.test(root.launchModel) ? Model.shortName(root.launchModel)
+                                                             : root.selectedModelLabel)
                         : (root.activeScanning ? "Scanning…" : "Select a model")
                   opacity: root.selectedModelLabel !== "" ? 0.85 : 0.45
-                  elide: Text.ElideRight
                 }
 
               }
@@ -9132,12 +9065,11 @@ Panel {
                             opacity: current ? 1.0 : 0.45
                           }
 
-                          PanelText {
+                          WordText {
                             Layout.fillWidth: true
-                            text: isDir ? node.name : node.label
+                            full: isDir ? node.name : Model.leafLabel(node.label, node.path)
                             color: current ? Commons.Color.accent : root.bar.foreground
                             opacity: isDir ? 0.9 : (current ? 1.0 : 0.85)
-                            elide: Text.ElideRight
                           }
 
                           RowLayout {
@@ -9275,16 +9207,15 @@ Panel {
               Layout.fillWidth: true
               spacing: Style.space(6)
 
-              PanelText {
+              WordText {
                 Layout.fillWidth: true
-                text: {
+                full: {
                   if (root.launchModel === "")
                     return "Select a model first"
-                  var name = Model.baseName(root.launchModel).replace(/\.gguf$/i, "")
+                  var name = Model.shortName(root.launchModel)
                   return root.hasProfile ? "Profile · " + name : "Tuning · " + name
                 }
                 opacity: root.launchModel === "" ? 0.45 : 0.7
-                elide: Text.ElideMiddle
               }
 
               Button {

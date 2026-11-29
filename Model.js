@@ -344,6 +344,34 @@ function shortName(path) {
   return parts.slice(0, size + 1).join("-") + (quant ? " " + quant : "")
 }
 
+// Text cut to `max` characters at the end of a word, with an ellipsis: a name
+// is never left broken in the middle of a word. A word longer than the room
+// that is left is the one case cut where it stands.
+function cutAtWord(text, max) {
+  var s = String(text === undefined || text === null ? "" : text)
+  var limit = parseInt(max, 10)
+  if (!isFinite(limit) || limit < 2 || s.length <= limit) return s
+  var head = s.slice(0, limit - 1)
+  // A separator right after the head means the head already ends on a word.
+  if (!/[\s\-_·\/.:]/.test(s.charAt(limit - 1))) {
+    var m = head.match(/^(.*)[\s\-_·\/.:]/)
+    if (m && m[1].length >= limit * 0.4) head = m[1]
+  }
+  return head.replace(/[\s\-_·\/.:]+$/, "") + "…"
+}
+
+// A file's name under the folder that holds it: when the folder is named after
+// the model, only what tells the files apart is left ("IQ3_M", "Q4_K_M").
+function leafLabel(label, path) {
+  var parts = String(path || "").split("/")
+  var dir = parts.length > 1 ? parts[parts.length - 2] : ""
+  var name = String(label || "")
+  if (dir !== "" && name.length > dir.length + 1 && name.indexOf(dir) === 0 &&
+      /[\-_. ]/.test(name.charAt(dir.length)))
+    return name.slice(dir.length + 1)
+  return name
+}
+
 function isMmprojName(name) {
   return /mmproj/i.test(name)
 }
@@ -877,6 +905,8 @@ if (typeof module !== "undefined") {
     ancestorDirs: ancestorDirs,
     baseName: baseName,
     shortName: shortName,
+    cutAtWord: cutAtWord,
+    leafLabel: leafLabel,
     baseModelName: baseModelName,
     isMtpName: isMtpName,
     classifyModelFiles: classifyModelFiles,

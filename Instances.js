@@ -401,13 +401,14 @@ function formatMem(mb) {
  * @param {object} inst      an instance snapshot
  * @param {object} [stat]    its parseStats entry, when it listens
  * @param {number} [lastRate] the last generation rate seen, tokens/s
+ * @param {string} [host]     the address the servers listen on
  * @returns {{label: string, detail: string}[]}
  */
-function facts(inst, stat, lastRate) {
+function facts(inst, stat, lastRate, host) {
   var s = inst || {}
   var rows = []
   var owner = ownerLabel(s)
-  rows.push({ label: "Port", detail: (s.port > 0 ? String(s.port) : "none") +
+  rows.push({ label: "Address", detail: (s.port > 0 ? (host ? host + ":" : "") + s.port : "no port") +
     (owner === "" ? "" : " · " + (owner === "this widget" ? "started here" : owner)) })
   if (s.build) rows.push({ label: "Build", detail: String(s.build) })
   if (s.running && stat) {
