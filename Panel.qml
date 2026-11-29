@@ -7210,7 +7210,7 @@ Panel {
       // The mark: one index card, the same size whatever the number of
       // servers (a card each grew with the count). The number on it is how
       // many are up; a second sheet behind says there are several. It is the
-      // status too, and it does not move: hollow when nothing runs, solid when
+      // status too: hollow when nothing runs, solid when
       // something does, in the warning colour while a server starts and in
       // the accent while one generates or reads a prompt.
       Item {
@@ -7219,16 +7219,37 @@ Panel {
         readonly property int up: Instances.runningCount(root.allStates)
         readonly property bool starting: root.allStates.some(function(s) { return !!s.starting })
         readonly property bool busy: root.aggregateRate > 0 || root.leadingPrompt !== null
-        readonly property color ink: mark.starting ? Commons.Color.warning
+        property color ink: mark.starting ? Commons.Color.warning
           : (mark.busy ? Commons.Color.accent : root.bar.foreground)
+        Behavior on ink { ColorAnimation { duration: Style.duration(220) } }
         readonly property bool solid: mark.up > 0 || mark.starting
-        width: Style.space(17)
-        height: Style.space(16)
+
+        // It moves only while there is something to say, and rests otherwise:
+        // working, the tab runs along the card and the sheet behind slips out
+        // and back, as when leafing through an index; starting, the card
+        // breathes. Idle or stopped, nothing runs.
+        property real leaf: 0
+        SequentialAnimation on leaf {
+          running: mark.busy && root.visible
+          loops: Animation.Infinite
+          NumberAnimation { to: 1; duration: Style.duration(700); easing.type: Easing.InOutSine }
+          NumberAnimation { to: 0; duration: Style.duration(700); easing.type: Easing.InOutSine }
+          onRunningChanged: if (!running) mark.leaf = 0
+        }
+        SequentialAnimation on opacity {
+          running: mark.starting && root.visible
+          loops: Animation.Infinite
+          NumberAnimation { to: 0.4; duration: Style.duration(500); easing.type: Easing.InOutSine }
+          NumberAnimation { to: 1; duration: Style.duration(500); easing.type: Easing.InOutSine }
+          onRunningChanged: if (!running) mark.opacity = 1
+        }
+        width: Style.space(19)
+        height: Style.space(17)
 
         // The sheet behind, with the hard offset of the panel's shadows.
         Rectangle {
           visible: root.allStates.length > 1
-          x: Style.space(3); y: Style.space(5)
+          x: Style.space(3) + mark.leaf * Style.space(1.5); y: Style.space(5) + mark.leaf * Style.space(1.5)
           width: Style.space(14); height: Style.space(11)
           radius: 1
           color: "transparent"
@@ -7237,6 +7258,7 @@ Panel {
         }
         // The index tab.
         Rectangle {
+          x: mark.leaf * Style.space(7)
           width: Style.space(7); height: Style.space(4)
           radius: 1
           color: mark.solid ? mark.ink : Qt.alpha(mark.ink, 0.45)
