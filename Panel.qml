@@ -7253,63 +7253,55 @@ Panel {
       anchors.margins: Style.space(8)
       spacing: Style.space(6)
 
-      // Header: Backend status
-      RowLayout {
-        Layout.fillWidth: true
-        spacing: Style.space(6)
-
-        Rectangle {
-          width: 8
-          height: 8
-          radius: width / 2
-          color: root.running ? Commons.Color.accent : (root.starting ? Commons.Color.warning : Commons.Color.muted)
-        }
-
-        PanelText {
-          text: root.backendSpec.label
-          font.bold: true
-        }
-
-        Item { Layout.fillWidth: true }
-
-        PanelText {
-          text: root.starting ? "Starting…" : (root.running ? (root.tokensPerSec > 0 ? root.tokensPerSec.toFixed(1) + " t/s" : "Active") : "Stopped")
-          color: root.running ? Commons.Color.accent : root.bar.foreground
-          font.pixelSize: root.fontSizeSmall
-          font.features: root.tabularFigures
-          opacity: 0.8
-        }
-      }
-
-      // One ruled line a server: what it serves, its port, its state. The
-      // card used to describe the first server only.
+      // A block a server: its engine and state on one line, what it serves
+      // under it. A single header naming the first server's engine made the
+      // others read as more instances of it.
       Repeater {
         model: root.allStates
-        delegate: RowLayout {
+        delegate: ColumnLayout {
           id: briefRow
           required property var modelData
+          required property int index
           readonly property real rate: Number(briefRow.modelData.tokensPerSec) || 0
+          readonly property bool up: !!briefRow.modelData.running
           Layout.fillWidth: true
-          implicitHeight: root.rowHeight
-          spacing: Style.space(6)
+          spacing: 0
 
-          WordText {
-            full: briefRow.modelData.model ? Model.shortName(briefRow.modelData.model)
-                                           : (briefRow.modelData.running ? "none loaded" : "no model")
-            room: briefLayout.width * 0.68
-            font.pixelSize: root.fontSizeSmall
-            font.bold: true
+          RowLayout {
+            Layout.fillWidth: true
+            implicitHeight: root.rowHeight
+            spacing: Style.space(6)
+
+            Rectangle {
+              width: 8; height: 8; radius: 4
+              color: briefRow.up ? Commons.Color.accent
+                : (briefRow.modelData.starting ? Commons.Color.warning : Commons.Color.muted)
+            }
+            PanelText {
+              text: briefRow.index >= root.instanceStates.length ? "System One"
+                : Backends.get(Instances.backendOf(root.backend, briefRow.index)).label
+              font.bold: true
+            }
+            Leader {}
+            PanelText {
+              text: ":" + briefRow.modelData.port + " · " +
+                    (briefRow.modelData.starting ? "starting"
+                     : !briefRow.up ? "off"
+                     : briefRow.rate > 0 ? briefRow.rate.toFixed(1) + " t/s" : "up")
+              color: briefRow.rate > 0 ? Commons.Color.accent : root.bar.foreground
+              opacity: briefRow.up ? 0.85 : 0.45
+              font.pixelSize: root.fontSizeSmall
+              font.features: root.tabularFigures
+            }
           }
-          Leader {}
-          PanelText {
-            text: ":" + briefRow.modelData.port + " · " +
-                  (briefRow.modelData.starting ? "starting"
-                   : !briefRow.modelData.running ? "off"
-                   : briefRow.rate > 0 ? briefRow.rate.toFixed(1) + " t/s" : "up")
-            color: briefRow.rate > 0 ? Commons.Color.accent : root.bar.foreground
-            opacity: briefRow.modelData.running ? 0.85 : 0.45
+          WordText {
+            Layout.fillWidth: true
+            Layout.leftMargin: Style.space(14)
+            full: briefRow.modelData.model ? Model.shortName(briefRow.modelData.model)
+                                           : (briefRow.up ? "none loaded" : "no model")
+            room: briefLayout.width - Style.space(14)
             font.pixelSize: root.fontSizeSmall
-            font.features: root.tabularFigures
+            opacity: 0.7
           }
         }
       }
