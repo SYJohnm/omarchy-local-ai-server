@@ -97,6 +97,9 @@ pub struct Server {
     /// A server left behind by an earlier panel: its process, which we can still stop
     /// even though we have neither its handle nor its output.
     pub adopted_pid: Option<u32>,
+    /// Where this server listens and what its saved prompt is called, when it keeps one.
+    cache: Option<(u16, String)>,
+    restored: bool,
 }
 
 pub fn exe() -> PathBuf {
@@ -136,6 +139,8 @@ impl Server {
             log: Vec::new(),
             history: Vec::new(),
             experts: None,
+            cache: None,
+            restored: false,
             reading: None,
             prompt_tokens: 0,
             kind: Kind::Strata,
@@ -169,6 +174,8 @@ impl Server {
         }
         let args = engine::args(build, model, port, settings);
         let env = engine::env(build, port);
+        self.cache = settings.prompt_cache.then(|| (port, cache_file(model)));
+        self.restored = false;
         self.start(build, args, env, State::Loading);
     }
 
@@ -274,6 +281,13 @@ impl Server {
     }
 
     pub fn stop(&mut self) {
+        // Write the prompt out before the process goes, which is the whole difference
+        // between stopping a server and killing it.
+        if let Some((port, file)) = self.cache.clone() {
+            if self.state == State::Ready {
+                save_prompt(port, &file);
+            }
+        }
         if let Some(c) = self.child.as_mut() {
             c.kill().ok();
             c.wait().ok();
@@ -283,6 +297,8 @@ impl Server {
             terminate(pid);
         }
         self.child = None;
+        self.cache = None;
+        self.restored = false;
         self.state = State::Stopped;
         self.rate = 0.0;
         self.prefill = 0.0;
@@ -325,6 +341,15 @@ impl Server {
                 }
             }
         }
+        // Once it is up, take last run's prompt back. On its own thread: the file can
+        // be a gigabyte and the panel has a tick to keep.
+        if self.state == State::Ready && !self.restored {
+            self.restored = true;
+            if let Some((port, file)) = self.cache.clone() {
+                thread::spawn(move || restore_prompt(port, &file));
+            }
+        }
+
         // A child that died on its own must not leave the panel claiming it is up.
         if let Some(c) = self.child.as_mut() {
             if let Ok(Some(status)) = c.try_wait() {
@@ -437,6 +462,15 @@ mod tests {
         assert_eq!(parse_prompt_total("[12:02:45] done: prompt=23 tok (0 cached) -> 126 tok"), None);
         assert_eq!(parse_prefill_tokens("[12:02:56] prefill: 8.9 tok/s, 2048 tok"), Some(2048));
         assert_eq!(parse_prefill_tokens("[12:02:19] plan: prefill 518 MB"), None);
+    }
+
+    #[test]
+    fn a_saved_prompt_is_named_after_its_model_and_nothing_else() {
+        assert_eq!(cache_file("qwen36"), "qwen36.bin");
+        // the server only accepts letters, digits, - _ . and no folder
+        let f = cache_file("Qwen3.6-35B/A3B:q8");
+        assert_eq!(f, "Qwen3.6-35B-A3B-q8.bin");
+        assert!(!f.contains('/') && !f.contains(':'));
     }
 
     #[test]
@@ -574,4 +608,54 @@ pub fn terminate(pid: u32) -> bool {
         CloseHandle(h);
         ok
     }
+}
+
+/// A slot's saved prompt is named after the model, because a server only reads back a
+/// file written by the same model and the same cache type.
+pub fn cache_file(model: &str) -> String {
+    let safe: String = model
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
+        .collect();
+    format!("{safe}.bin")
+}
+
+/// One bare HTTP POST with a JSON body, for the two slot calls.
+fn post(port: u16, path: &str, body: &str, wait: Duration) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut sock =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).ok()?;
+    sock.set_read_timeout(Some(wait)).ok()?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    sock.write_all(req.as_bytes()).ok()?;
+    let mut out = Vec::new();
+    sock.take(4096).read_to_end(&mut out).ok()?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Ask the server to write slot 0's prompt out. Done before stopping it, and waited
+/// for: the file is the point of stopping gently rather than killing outright.
+pub fn save_prompt(port: u16, file: &str) -> bool {
+    post(
+        port,
+        "/slots/0?action=save",
+        &format!("{{\"filename\":\"{file}\"}}"),
+        Duration::from_secs(20),
+    )
+    .is_some_and(|r| r.contains("n_saved") || r.contains("n_written"))
+}
+
+/// Read one back after a load. The next request whose prompt starts with those tokens
+/// prefills only the rest.
+pub fn restore_prompt(port: u16, file: &str) -> bool {
+    post(
+        port,
+        "/slots/0?action=restore",
+        &format!("{{\"filename\":\"{file}\"}}"),
+        Duration::from_secs(20),
+    )
+    .is_some_and(|r| r.contains("n_restored") || r.contains("n_read"))
 }

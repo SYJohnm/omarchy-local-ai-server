@@ -183,14 +183,29 @@ pub fn parse_ollama_list(text: &str) -> Vec<String> {
 
 /// The arguments that start `model` on `build`, listening on `port`.
 pub fn args(build: &Build, model: &str, port: u16, settings: &Settings) -> Vec<String> {
+    // Both servers keep a slot's prompt in a folder and read it back on request; the
+    // flag is what turns their /slots endpoints on at all.
+    let slots: Vec<String> = if settings.prompt_cache {
+        std::fs::create_dir_all(crate::settings::slots_dir()).ok();
+        vec![
+            "--slot-save-path".into(),
+            crate::settings::slots_dir().display().to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
     match build.kind {
-        Kind::Strata => vec![
-            "serve".into(),
-            "--preset".into(),
-            preset::path(model).display().to_string(),
-            "--addr".into(),
-            format!("127.0.0.1:{port}"),
-        ],
+        Kind::Strata => [
+            vec![
+                "serve".to_string(),
+                "--preset".into(),
+                preset::path(model).display().to_string(),
+                "--addr".into(),
+                format!("127.0.0.1:{port}"),
+            ],
+            slots,
+        ]
+        .concat(),
         // Not --models-preset: that only works in router mode, and the child the router
         // spawns cannot create a CUDA context on this machine. These are the very flags
         // the router would have passed it.
@@ -204,6 +219,7 @@ pub fn args(build: &Build, model: &str, port: u16, settings: &Settings) -> Vec<S
                 "--port".into(),
                 port.to_string(),
             ]);
+            v.extend(slots);
             v
         }
         // ollama loads a model when a request names one; serve is all it takes.

@@ -45,6 +45,7 @@ pub fn for_key(key: &str) -> Option<&'static str> {
         "model_dirs" => "Folders scanned for .gguf files. Empty means they are guessed from where the presets already point.",
         "forks" => "Binaries named one by one, for builds that live nowhere in particular.",
         "port" => "Where the chat server listens. Anything speaking the OpenAI API can be pointed at it.",
+        "prompt_cache" | "prompt cache" => "Write the prompt out when the server stops and read it back when it starts, so the same conversation is not read again from scratch.",
         "accent" => "system follows the Windows accent colour; #rrggbb forces one.",
         "theme" => "system follows light or dark mode in Windows.",
         "sysone_port" => "Where the decision model listens, which must not be the chat server's port.",

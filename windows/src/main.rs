@@ -810,7 +810,7 @@ impl Sheet {
     /// What is running, where, and on what. Read first, tweak later.
     fn server_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
-        let (kind, build, running, port, prefill, adopted, builds) = {
+        let (kind, build, running, port, prefill, adopted, builds, cache) = {
             let s = self.state.borrow();
             (
                 s.kind,
@@ -820,6 +820,7 @@ impl Sheet {
                 s.server.prefill,
                 matches!(s.server.state, State::Adopted(_) | State::Busy),
                 s.builds_here().len(),
+                s.settings.prompt_cache,
             )
         };
         let build_name = build.as_ref().map(|b| b.name.clone()).unwrap_or_else(|| "none".into());
@@ -849,6 +850,18 @@ impl Sheet {
                 self.fact("build", build_name).into_any_element()
             })
             .child(self.fact("endpoint", format!("127.0.0.1:{port}")))
+            .child(self.choice(
+                "prompt_cache",
+                "prompt cache",
+                if cache { "on" } else { "off" },
+                cx,
+                move |this, _| {
+                    let mut s = this.state.borrow_mut();
+                    s.settings.prompt_cache = !s.settings.prompt_cache;
+                    s.settings.save();
+                    s.restart_if_running();
+                },
+            ))
             .child(self.fact(
                 "prefill",
                 if prefill > 0.0 { format!("{prefill:.0} tok/s") } else { "-".into() },

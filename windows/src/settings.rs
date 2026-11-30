@@ -34,6 +34,9 @@ pub struct Settings {
     pub sysone_port: u16,
     pub sysone_ngl: i32,
     pub sysone_threads: u32,
+    /// Keep a slot's prompt across restarts: the next request that starts with the
+    /// same tokens prefills only the rest, which on a long prompt is most of the wait.
+    pub prompt_cache: bool,
     pub accent: Option<u32>,
     /// None follows Windows, Some(true) forces dark.
     pub dark: Option<bool>,
@@ -54,6 +57,7 @@ impl Default for Settings {
             sysone_port: 8081,
             sysone_ngl: 0,
             sysone_threads: 0,
+            prompt_cache: true,
             accent: None,
             dark: None,
         }
@@ -70,6 +74,12 @@ fn base() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     base().join("settings.json")
+}
+
+/// Where a slot's saved prompt goes. One folder for every engine: the file names
+/// carry the model and the cache type, and a server only reads back its own.
+pub fn slots_dir() -> PathBuf {
+    base().join("slots")
 }
 
 /// The INI this used to be written as, read once so an existing setup is not lost.
@@ -133,6 +143,9 @@ impl Settings {
         if let Some(n) = v["sysone_threads"].as_u64() {
             s.sysone_threads = n as u32;
         }
+        if let Some(b) = v["prompt_cache"].as_bool() {
+            s.prompt_cache = b;
+        }
         s.accent = v["accent"]
             .as_str()
             .and_then(|a| u32::from_str_radix(a.trim_start_matches('#'), 16).ok());
@@ -189,6 +202,7 @@ impl Settings {
             "sysone_port": self.sysone_port,
             "sysone_ngl": self.sysone_ngl,
             "sysone_threads": self.sysone_threads,
+            "prompt_cache": self.prompt_cache,
             "accent": self.accent.map(|a| format!("#{a:06x}")).unwrap_or_else(|| "system".into()),
             "theme": match self.dark {
                 Some(true) => "dark",
@@ -250,6 +264,7 @@ mod tests {
             sysone_port: 8081,
             sysone_ngl: 0,
             sysone_threads: 6,
+            prompt_cache: false,
         };
         let back = Settings::from_json(&s.to_json());
         assert_eq!(back.llama_dirs, s.llama_dirs);
@@ -264,6 +279,7 @@ mod tests {
         assert_eq!(back.sysone_build, None);
         assert_eq!(back.sysone_ngl, 0);
         assert_eq!(back.sysone_threads, 6);
+        assert!(!back.prompt_cache);
         // a path with a semicolon in it would have broken the old format
         let odd = Settings {
             model_dirs: vec![PathBuf::from(r"D:\odd;name")],
