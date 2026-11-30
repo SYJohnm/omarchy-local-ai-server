@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+mod llama;
 mod preset;
 mod server;
 mod settings;
@@ -854,19 +855,25 @@ fn main() {
         cx.spawn(async move |cx| loop {
             Timer::after(Duration::from_millis(250)).await;
 
-            let (tooltip, color, running) = {
+            let (tooltip, color, pose, uneaten, running) = {
                 let mut s = st.borrow_mut();
                 s.server.tick();
                 let pid = s.server.pid().unwrap_or(0);
                 s.probe.watch(pid);
-                let text = format!(
-                    "{} · {}",
-                    s.model,
-                    Sheet::status_text(&s.server.state, s.server.rate)
-                );
-                (text, tray::color_for(&s.server.state), s.server.running())
+                let reading = s.server.reading;
+                let detail = match reading {
+                    Some(p) => format!("reading {}% · {:.0} tok/s", (p * 100.0).round(), s.server.prefill),
+                    None => Sheet::status_text(&s.server.state, s.server.rate),
+                };
+                (
+                    format!("{} · {}", s.model, detail),
+                    tray::color_for(&s.server.state),
+                    tray::pose_for(&s.server.state, s.server.rate, reading),
+                    1.0 - reading.unwrap_or(0.0),
+                    s.server.running(),
+                )
             };
-            tray.update(&tooltip, color, running);
+            tray.update(&tooltip, color, pose, uneaten, running);
 
             match tray.poll() {
                 Some(tray::Action::Open) => {

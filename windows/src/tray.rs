@@ -1,11 +1,17 @@
-//! The tray icon is the tool. It carries the state in its colour, the model and rate in
-//! its tooltip, and the few actions worth having without opening anything; the flyout is
-//! for the rest, and the preset file for everything else.
+//! The tray icon is the tool. It carries the state in the llama's pose and its colour,
+//! the model and rate in its tooltip, and the few actions worth having without opening
+//! anything; the flyout is for the rest, and the preset file for everything else.
+//!
+//! Sixteen pixels hold a mark or two digits, not both, so the mark won: the rate is in
+//! the tooltip, and the prompt being read is the dots the llama eats.
 
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::llama::{self, Pose};
 use crate::server::State;
+
+const SIZE: usize = 16;
 
 pub enum Action {
     Open,
@@ -24,6 +30,18 @@ pub fn color_for(state: &State) -> (u8, u8, u8) {
     }
 }
 
+/// What the animal is doing, from what the server is doing.
+pub fn pose_for(state: &State, rate: f32, reading: Option<f32>) -> Pose {
+    match state {
+        State::Failed(_) => Pose::Sitting,
+        State::Loading | State::Calibrating => Pose::Rising,
+        State::Ready if reading.is_some() => Pose::Grazing,
+        State::Ready if rate > 0.0 => Pose::Galloping,
+        State::Ready | State::Adopted => Pose::Standing,
+        State::Stopped => Pose::Lying,
+    }
+}
+
 pub struct Tray {
     _icon: Option<TrayIcon>,
     start: MenuItem,
@@ -32,7 +50,7 @@ pub struct Tray {
     login: CheckMenuItem,
     quit: MenuItem,
     last_tooltip: String,
-    last_color: (u8, u8, u8),
+    last_mark: (Pose, u8, (u8, u8, u8)),
 }
 
 impl Tray {
@@ -40,7 +58,8 @@ impl Tray {
         let open = MenuItem::new("Open panel", true, None);
         let start = MenuItem::new("Start", true, None);
         let stop = MenuItem::new("Stop", false, None);
-        let login = CheckMenuItem::new("Start on login", true, crate::settings::start_on_login(), None);
+        let login =
+            CheckMenuItem::new("Start on login", true, crate::settings::start_on_login(), None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
         for item in [
@@ -57,7 +76,7 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Local AI Server")
-            .with_icon(dot((130, 136, 143)))
+            .with_icon(mark(Pose::Lying, 1.0, (130, 136, 143)))
             .build()
             .ok();
         Tray {
@@ -68,21 +87,33 @@ impl Tray {
             login,
             quit,
             last_tooltip: String::new(),
-            last_color: (0, 0, 0),
+            last_mark: (Pose::Lying, 255, (130, 136, 143)),
         }
     }
 
-    pub fn update(&mut self, tooltip: &str, color: (u8, u8, u8), running: bool) {
+    /// `uneaten` is how much of the prompt is still to read, 0..1.
+    pub fn update(
+        &mut self,
+        tooltip: &str,
+        color: (u8, u8, u8),
+        pose: Pose,
+        uneaten: f32,
+        running: bool,
+    ) {
         if tooltip != self.last_tooltip {
             self.last_tooltip = tooltip.to_string();
             if let Some(i) = self._icon.as_ref() {
                 i.set_tooltip(Some(tooltip)).ok();
             }
         }
-        if color != self.last_color {
-            self.last_color = color;
+        // Redraw only when the picture would differ: the dots go in thirds, so the meal
+        // is compared at the step it is drawn in rather than at every percent.
+        let step = (uneaten.clamp(0.0, 1.0) * 3.0 - 0.001).ceil().max(0.0) as u8;
+        let mark_now = (pose, step, color);
+        if mark_now != self.last_mark {
+            self.last_mark = mark_now;
             if let Some(i) = self._icon.as_ref() {
-                i.set_icon(Some(dot(color))).ok();
+                i.set_icon(Some(mark(pose, uneaten, color))).ok();
             }
         }
         self.start.set_enabled(!running);
@@ -122,26 +153,9 @@ impl Tray {
     }
 }
 
-/// A filled dot, drawn rather than shipped: the state is the colour.
-fn dot((r, g, b): (u8, u8, u8)) -> Icon {
-    const N: i32 = 16;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = ((x * 2 - N + 1) as f32 / 2.0, (y * 2 - N + 1) as f32 / 2.0);
-            let d = dx * dx + dy * dy;
-            // a soft edge, so the dot does not look sawn off at this size
-            let a = if d <= 36.0 {
-                255
-            } else if d <= 49.0 {
-                (255.0 * (49.0 - d) / 13.0) as u8
-            } else {
-                0
-            };
-            rgba.extend_from_slice(&[r, g, b, a]);
-        }
-    }
-    Icon::from_rgba(rgba, N as u32, N as u32).expect("16x16 rgba is a valid icon")
+fn mark(pose: Pose, uneaten: f32, color: (u8, u8, u8)) -> Icon {
+    Icon::from_rgba(llama::rgba(pose, uneaten, color, SIZE), SIZE as u32, SIZE as u32)
+        .expect("16x16 rgba is a valid icon")
 }
 
 #[cfg(test)]
@@ -164,5 +178,16 @@ mod tests {
                 "two states share a colour, so the icon cannot tell them apart"
             );
         }
+    }
+
+    #[test]
+    fn the_pose_says_what_the_server_is_doing() {
+        assert_eq!(pose_for(&State::Stopped, 0.0, None), Pose::Lying);
+        assert_eq!(pose_for(&State::Loading, 0.0, None), Pose::Rising);
+        assert_eq!(pose_for(&State::Ready, 0.0, None), Pose::Standing);
+        assert_eq!(pose_for(&State::Ready, 27.0, None), Pose::Galloping);
+        // reading the prompt wins over the rate left over from the last reply
+        assert_eq!(pose_for(&State::Ready, 27.0, Some(0.4)), Pose::Grazing);
+        assert_eq!(pose_for(&State::Failed("x".into()), 0.0, None), Pose::Sitting);
     }
 }

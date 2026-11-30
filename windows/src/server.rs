@@ -31,8 +31,10 @@ enum Event {
     Line(String),
     Rate(f32),
     Prefill(f32),
+    /// Tokens of the prompt read so far, and how many there are in all.
+    Read(u32, u32),
+    Done,
     State(State),
-    Exited(i32),
 }
 
 pub struct Server {
@@ -48,6 +50,10 @@ pub struct Server {
     /// Experts the load fitted in VRAM, out of all of them: what share of the model the
     /// card actually carries.
     pub experts: Option<(u32, u32)>,
+    /// How far into the prompt the server is, while it is still reading one. None once
+    /// the reply starts, so the icon can go back to showing the rate.
+    pub reading: Option<f32>,
+    prompt_tokens: u32,
     /// Whose output we are reading, which decides how it is read.
     pub kind: Kind,
 }
@@ -83,6 +89,8 @@ impl Server {
             log: Vec::new(),
             history: Vec::new(),
             experts: None,
+            reading: None,
+            prompt_tokens: 0,
             kind: Kind::Strata,
         }
     }
@@ -128,6 +136,8 @@ impl Server {
         self.log.clear();
         self.history.clear();
         self.experts = None;
+        self.reading = None;
+        self.prompt_tokens = 0;
         self.rate = 0.0;
         self.prefill = 0.0;
         self.kind = build.kind;
@@ -160,6 +170,15 @@ impl Server {
                             if let Some(r) = tg {
                                 tx.send(Event::Rate(r)).ok();
                             }
+                            if let Some(total) = parse_prompt_total(&line) {
+                                tx.send(Event::Read(0, total)).ok();
+                            }
+                            if let Some(done) = parse_prefill_tokens(&line) {
+                                tx.send(Event::Read(done, 0)).ok();
+                            }
+                            if line.contains("] done:") {
+                                tx.send(Event::Done).ok();
+                            }
                             if let Some(p) = pp {
                                 tx.send(Event::Prefill(p)).ok();
                             }
@@ -187,6 +206,7 @@ impl Server {
         self.state = State::Stopped;
         self.rate = 0.0;
         self.prefill = 0.0;
+        self.reading = None;
     }
 
     /// Drain what the server said since the last tick. Called on a timer by the panel.
@@ -202,7 +222,18 @@ impl Server {
                 }
                 Event::Prefill(p) => self.prefill = p,
                 Event::State(s) => self.state = s,
-                Event::Exited(_) => {}
+                Event::Read(done, total) => {
+                    if total > 0 {
+                        self.prompt_tokens = total;
+                        self.reading = (total > 0).then_some(0.0);
+                    } else if self.prompt_tokens > 0 {
+                        self.reading = Some((done as f32 / self.prompt_tokens as f32).clamp(0.0, 1.0));
+                    }
+                }
+                Event::Done => {
+                    self.reading = None;
+                    self.prompt_tokens = 0;
+                }
                 Event::Line(l) => {
                     if let Some(e) = parse_experts(&l) {
                         self.experts = Some(e);
@@ -263,6 +294,23 @@ fn number_after(line: &str, word: &str) -> Option<f32> {
     after.contains("tok/s").then_some(v)
 }
 
+/// `request: POST /v1/chat/completions ... prompt=21 tok stream=false` - how long the
+/// prompt is, which is what turns the prefill lines into a percentage.
+pub fn parse_prompt_total(line: &str) -> Option<u32> {
+    if !line.contains("] request:") {
+        return None;
+    }
+    let after = line.split("prompt=").nth(1)?;
+    after.split_whitespace().next()?.parse().ok()
+}
+
+/// `prefill: 8.9 tok/s, 16 tok` - the tokens of the prompt read so far.
+pub fn parse_prefill_tokens(line: &str) -> Option<u32> {
+    let after = line.split("prefill:").nth(1)?;
+    let (_, tokens) = after.split_once(',')?;
+    tokens.trim().split_whitespace().next()?.parse().ok()
+}
+
 /// `... expert slots 3690 MB, resident experts 2826/10240`
 pub fn parse_experts(line: &str) -> Option<(u32, u32)> {
     let after = line.split("resident experts").nth(1)?;
@@ -299,6 +347,16 @@ mod tests {
         assert_eq!(parse_prefill(done), Some(6.6));
         // the load plan mentions prefill in MB: not a rate
         assert_eq!(parse_prefill("plan: weights 2784 MB (KV 1038 MB, prefill 518 MB)"), None);
+    }
+
+    #[test]
+    fn follows_how_far_into_the_prompt_the_server_is() {
+        let req = "[12:02:19] request: POST /v1/chat/completions key=open model=x prompt=4096 tok stream=false tools=0";
+        assert_eq!(parse_prompt_total(req), Some(4096));
+        // the done line also carries prompt=, and would reset the total mid-reply
+        assert_eq!(parse_prompt_total("[12:02:45] done: prompt=23 tok (0 cached) -> 126 tok"), None);
+        assert_eq!(parse_prefill_tokens("[12:02:56] prefill: 8.9 tok/s, 2048 tok"), Some(2048));
+        assert_eq!(parse_prefill_tokens("[12:02:19] plan: prefill 518 MB"), None);
     }
 
     #[test]
