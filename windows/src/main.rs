@@ -49,6 +49,27 @@ enum Tab {
     Server,
     Model,
     Tuning,
+    Settings,
+}
+
+/// What a row edits when it is typed into.
+#[derive(PartialEq, Clone)]
+enum Field {
+    /// A key of the current model's preset.
+    Preset(String),
+    /// A key of the panel's own settings.
+    Setting(&'static str),
+}
+
+/// The one row being typed into. gpui has no text field, so this is the whole of it:
+/// a buffer, a focus handle to receive the keys, and the field it will be written to.
+struct Editing {
+    field: Field,
+    buffer: String,
+    focus: gpui::FocusHandle,
+    /// The value is selected when the row opens, so the first key replaces it rather
+    /// than appending to it - which is what every other field in Windows does.
+    fresh: bool,
 }
 
 pub struct AppState {
@@ -173,6 +194,7 @@ pub struct Sheet {
     tab: Tab,
     /// Which folders of found models are unfolded.
     open_groups: std::collections::HashSet<String>,
+    editing: Option<Editing>,
 }
 
 impl Sheet {
@@ -186,6 +208,7 @@ impl Sheet {
             theme: Theme::system(accent, dark),
             tab: Tab::Server,
             open_groups: std::collections::HashSet::new(),
+            editing: None,
         }
     }
 
@@ -365,6 +388,173 @@ impl Sheet {
                     .child(bar("CPU", st.cpu))
                     .child(bar("t/s", if peak > 0.0 { rate / peak } else { 0.0 })),
             )
+    }
+
+    /// A row that can be typed into: the value until it is clicked, then a box with the
+    /// text and a caret. Enter writes it, Escape leaves it alone.
+    fn edit_row(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        value: String,
+        field: Field,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let editing = self.editing.as_ref().filter(|e| e.field == field);
+        let row = div().flex().flex_col().gap(px(2.0)).child(div().h(px(1.0)).bg(rgb(t.rule())));
+
+        let Some(e) = editing else {
+            let f = field.clone();
+            // a path is told apart by its end, and the row is 26 characters wide
+            let shown = if value.is_empty() {
+                "-".to_string()
+            } else {
+                preset::tail(&value, 26)
+            };
+            return row.child(
+                div()
+                    .id(id)
+                    .flex()
+                    .justify_between()
+                    .gap_3()
+                    .py(px(2.0))
+                    .px(px(4.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let focus = cx.focus_handle();
+                        focus.focus(window);
+                        this.editing = Some(Editing {
+                            field: f.clone(),
+                            buffer: value.clone(),
+                            focus,
+                            fresh: true,
+                        });
+                        cx.notify();
+                    }))
+                    .child(div().opacity(0.85).flex_none().child(label.into()))
+                    .child(div().opacity(0.45).child(shown)),
+            );
+        };
+
+        row.child(
+            div()
+                .id(id)
+                .track_focus(&e.focus)
+                .flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .py(px(1.0))
+                .px(px(4.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .bg(rgb(theme::tint(t.bg, t.text, 0.08)))
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                    let Some(e) = this.editing.as_mut() else { return };
+                    match ev.keystroke.key.as_str() {
+                        "enter" => this.commit(cx),
+                        "escape" => {
+                            this.editing = None;
+                        }
+                        "backspace" => {
+                            if e.fresh {
+                                e.buffer.clear();
+                                e.fresh = false;
+                            } else {
+                                e.buffer.pop();
+                            }
+                        }
+                        "a" if ev.keystroke.modifiers.control => e.fresh = true,
+                        "u" if ev.keystroke.modifiers.control => {
+                            e.buffer.clear();
+                            e.fresh = false;
+                        }
+                        _ => {
+                            if let Some(ch) = ev.keystroke.key_char.as_deref() {
+                                // control keys arrive with no printable character
+                                if !ch.is_empty() && !ev.keystroke.modifiers.control {
+                                    if e.fresh {
+                                        e.buffer.clear();
+                                        e.fresh = false;
+                                    }
+                                    e.buffer.push_str(ch);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(div().opacity(0.85).flex_none().child(label.into()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_color(if e.fresh { rgb(t.bg) } else { rgb(t.accent) })
+                                .when(e.fresh, |d| d.bg(rgb(t.accent)).px(px(2.0)))
+                                .child(e.buffer.clone()),
+                        )
+                        .child(div().w(px(6.0)).h(px(12.0)).ml(px(1.0)).bg(rgb(t.accent))),
+                ),
+        )
+    }
+
+    /// Write what was typed where it belongs, and make it take effect.
+    fn commit(&mut self, _cx: &mut Context<Self>) {
+        let Some(e) = self.editing.take() else { return };
+        let text = e.buffer.trim().to_string();
+        let mut s = self.state.borrow_mut();
+        match e.field {
+            Field::Preset(key) => {
+                let model = s.model.clone();
+                // numbers and booleans go in bare, anything else is a string
+                let quoted = if text.parse::<f64>().is_ok() || text == "true" || text == "false" {
+                    text.clone()
+                } else {
+                    format!("\"{text}\"")
+                };
+                preset::set(&model, &key, &quoted);
+                s.restart_if_running();
+            }
+            Field::Setting(key) => {
+                let paths = |v: &str| -> Vec<std::path::PathBuf> {
+                    v.split(';')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .collect()
+                };
+                match key {
+                    "preset_dir" => s.settings.preset_dir = std::path::PathBuf::from(&text),
+                    "llama_dir" => s.settings.llama_dir = std::path::PathBuf::from(&text),
+                    "model_dirs" => s.settings.model_dirs = paths(&text),
+                    "forks" => s.settings.forks = paths(&text),
+                    "port" => {
+                        if let Ok(p) = text.parse() {
+                            s.settings.port = p;
+                        }
+                    }
+                    "accent" => {
+                        s.settings.accent =
+                            u32::from_str_radix(text.trim_start_matches('#'), 16).ok();
+                    }
+                    _ => {}
+                }
+                s.settings.save();
+                s.builds = engine::builds(&s.settings);
+                let kind = s.kind;
+                s.build = s.builds.iter().find(|b| b.kind == kind).cloned();
+                s.rescan();
+                if !s.models.contains(&s.model) {
+                    s.model = s.models.first().cloned().unwrap_or_default();
+                }
+                self.theme = Theme::system(s.settings.accent, s.settings.dark);
+            }
+        }
     }
 
     /// A key cut from the same paper: solid face, hard offset shadow, and it goes down
@@ -671,6 +861,82 @@ impl Sheet {
             .into_any_element()
     }
 
+    /// The panel's own settings, so none of them needs the file opened.
+    fn settings_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (st, dark) = {
+            let s = self.state.borrow();
+            (
+                [
+                    ("preset_dir", s.settings.preset_dir.display().to_string()),
+                    ("llama_dir", s.settings.llama_dir.display().to_string()),
+                    (
+                        "model_dirs",
+                        s.model_dirs()
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(";"),
+                    ),
+                    (
+                        "forks",
+                        s.settings
+                            .forks
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(";"),
+                    ),
+                    ("port", s.settings.port.to_string()),
+                    (
+                        "accent",
+                        s.settings
+                            .accent
+                            .map(|a| format!("#{a:06x}"))
+                            .unwrap_or_else(|| "system".into()),
+                    ),
+                ],
+                s.settings.dark,
+            )
+        };
+        let login = settings::start_on_login();
+        let theme_now = match dark {
+            None => "system",
+            Some(true) => "dark",
+            Some(false) => "light",
+        };
+        let mut col = div().flex().flex_col();
+        for (key, value) in st {
+            col = col.child(self.edit_row(key, key, value, Field::Setting(key), cx));
+        }
+        col.child(self.choice("theme", "theme", theme_now, cx, move |this, _| {
+            let mut s = this.state.borrow_mut();
+            s.settings.dark = match s.settings.dark {
+                None => Some(true),
+                Some(true) => Some(false),
+                Some(false) => None,
+            };
+            s.settings.save();
+            this.theme = Theme::system(s.settings.accent, s.settings.dark);
+        }))
+        .child(self.choice(
+            "login",
+            "start on login",
+            if login { "on" } else { "off" },
+            cx,
+            move |_, _| {
+                settings::set_start_on_login(!login).ok();
+            },
+        ))
+        .child(
+            div()
+                .pt(px(6.0))
+                .text_size(px(10.0))
+                .opacity(0.45)
+                .child("click a value to type it; enter writes, escape leaves it"),
+        )
+        .into_any_element()
+    }
+
     /// The knobs. For RustingStrata they are its preset, which is also what the command
     /// line reads; for llama.cpp they are the model's section of models.ini.
     fn tuning_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -700,7 +966,10 @@ impl Sheet {
                     if matches!(k.as_str(), "ctx" | "kv" | "model") {
                         continue;
                     }
-                    col = col.child(self.fact(k, v));
+                    // leaked so the row can carry a 'static id; a preset has a handful
+                    // of keys and they are the same ones for the life of the panel
+                    let id: &'static str = Box::leak(k.clone().into_boxed_str());
+                    col = col.child(self.edit_row(id, k.clone(), v, Field::Preset(k), cx));
                 }
                 col.into_any_element()
             }
@@ -749,8 +1018,14 @@ impl Render for Sheet {
             Tab::Server => self.server_page(cx),
             Tab::Model => self.model_page(cx),
             Tab::Tuning => self.tuning_page(cx),
+            Tab::Settings => self.settings_page(cx),
         };
-        let tabs = [(Tab::Server, "Server"), (Tab::Model, "Model"), (Tab::Tuning, "Tuning")];
+        let tabs = [
+            (Tab::Server, "Server"),
+            (Tab::Model, "Model"),
+            (Tab::Tuning, "Tuning"),
+            (Tab::Settings, "Settings"),
+        ];
         let mut tab_row = div().flex().gap(px(4.0)).pb(px(4.0));
         for (i, (tab, label)) in tabs.into_iter().enumerate() {
             let current = self.tab == tab;

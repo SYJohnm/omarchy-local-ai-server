@@ -24,14 +24,16 @@ notification area, which goes away as soon as you look elsewhere:
 
 - the engine on an index tab, quiet while stopped, in the accent while running
 - the model and what it is doing, always in view
-- three pages, which read before they edit:
+- four pages, which read before they edit:
   - **Server** — engine, build, endpoint, prefill, and while it runs the gauges: how
     much of the model the card carries, then VRAM, CPU and the rate against its own best
   - **Model** — every model this engine offers, the loaded one ticked
   - **Tuning** — the knobs. **context** and **kv cache** commit the next value on a
     click and reload; the rest of the preset is listed under them
 - Start / Stop, Calibrate (RustingStrata only), and the chat page
-- `Edit preset` and `Settings`, for everything the sheet does not show
+- nothing needs a file opened: a value with a fixed set cycles on a click, anything
+  else is typed into the row - the value comes up selected, enter writes it, escape
+  leaves it. `Edit preset` in the footer stays as an escape hatch, not a requirement
 
 It is drawn the way `Panel.qml` draws: paper with a hard offset shadow, rows ruled
 underneath, keys that sink into their shadow, and the same `nf-fa-*` icons. The colours
@@ -96,5 +98,8 @@ writes the Run key itself.
 ## Not here yet
 
 - No log window: `Show log` lives in the Omarchy panel, not yet in the sheet.
-- No tooltips on the rows, and no inline editing: a value with a fixed set cycles on a
-  click, anything else is edited in the file.
+- No tooltips on the rows.
+- The editor is one line: no selection, no caret movement, no clipboard. Ctrl+U clears
+  it and Ctrl+A selects it again.
+- llama.cpp's `models.ini` is read but not yet written: its Tuning page shows the flags
+  without letting them be typed into.
