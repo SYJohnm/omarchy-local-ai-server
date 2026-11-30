@@ -24,7 +24,7 @@ pub fn color_for(state: &State) -> (u8, u8, u8) {
     match state {
         State::Ready => (60, 180, 90),
         State::Loading => (70, 130, 220),
-        State::Calibrating | State::Adopted => (224, 157, 83),
+        State::Calibrating | State::Adopted(_) | State::Busy => (224, 157, 83),
         State::Failed(_) => (210, 70, 70),
         State::Stopped => (130, 136, 143),
     }
@@ -37,7 +37,8 @@ pub fn pose_for(state: &State, rate: f32, reading: Option<f32>) -> Pose {
         State::Loading | State::Calibrating => Pose::Rising,
         State::Ready if reading.is_some() => Pose::Grazing,
         State::Ready if rate > 0.0 => Pose::Galloping,
-        State::Ready | State::Adopted => Pose::Standing,
+        State::Ready | State::Adopted(_) => Pose::Standing,
+        State::Busy => Pose::Lying,
         State::Stopped => Pose::Lying,
     }
 }

@@ -27,6 +27,13 @@ pub struct Settings {
     pub engine: String,
     pub build: Option<PathBuf>,
     pub port: u16,
+    /// The decision model that runs beside the chat server: its own binary, its own
+    /// port, its own layer count - 0 keeps it off a card that is already full.
+    pub sysone_model: Option<PathBuf>,
+    pub sysone_build: Option<PathBuf>,
+    pub sysone_port: u16,
+    pub sysone_ngl: i32,
+    pub sysone_threads: u32,
     pub accent: Option<u32>,
     /// None follows Windows, Some(true) forces dark.
     pub dark: Option<bool>,
@@ -42,6 +49,11 @@ impl Default for Settings {
             engine: "strata".into(),
             build: None,
             port: 8080,
+            sysone_model: None,
+            sysone_build: None,
+            sysone_port: 8081,
+            sysone_ngl: 0,
+            sysone_threads: 0,
             accent: None,
             dark: None,
         }
@@ -110,6 +122,17 @@ impl Settings {
         if let Some(p) = v["port"].as_u64() {
             s.port = p as u16;
         }
+        s.sysone_model = v["sysone_model"].as_str().map(PathBuf::from);
+        s.sysone_build = v["sysone_build"].as_str().map(PathBuf::from);
+        if let Some(p) = v["sysone_port"].as_u64() {
+            s.sysone_port = p as u16;
+        }
+        if let Some(n) = v["sysone_ngl"].as_i64() {
+            s.sysone_ngl = n as i32;
+        }
+        if let Some(n) = v["sysone_threads"].as_u64() {
+            s.sysone_threads = n as u32;
+        }
         s.accent = v["accent"]
             .as_str()
             .and_then(|a| u32::from_str_radix(a.trim_start_matches('#'), 16).ok());
@@ -161,6 +184,11 @@ impl Settings {
             "engine": self.engine,
             "build": self.build.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "auto".into()),
             "port": self.port,
+            "sysone_model": self.sysone_model.as_ref().map(|p| p.display().to_string()),
+            "sysone_build": self.sysone_build.as_ref().map(|p| p.display().to_string()),
+            "sysone_port": self.sysone_port,
+            "sysone_ngl": self.sysone_ngl,
+            "sysone_threads": self.sysone_threads,
             "accent": self.accent.map(|a| format!("#{a:06x}")).unwrap_or_else(|| "system".into()),
             "theme": match self.dark {
                 Some(true) => "dark",
@@ -217,6 +245,11 @@ mod tests {
             dark: Some(false),
             engine: "llamacpp".into(),
             build: Some(PathBuf::from(r"C:\b\llama-server.exe")),
+            sysone_model: Some(PathBuf::from(r"D:\d1-2B.gguf")),
+            sysone_build: None,
+            sysone_port: 8081,
+            sysone_ngl: 0,
+            sysone_threads: 6,
         };
         let back = Settings::from_json(&s.to_json());
         assert_eq!(back.llama_dirs, s.llama_dirs);
@@ -227,6 +260,10 @@ mod tests {
         assert_eq!(back.dark, Some(false));
         assert_eq!(back.engine, "llamacpp");
         assert_eq!(back.build, s.build);
+        assert_eq!(back.sysone_model, s.sysone_model);
+        assert_eq!(back.sysone_build, None);
+        assert_eq!(back.sysone_ngl, 0);
+        assert_eq!(back.sysone_threads, 6);
         // a path with a semicolon in it would have broken the old format
         let odd = Settings {
             model_dirs: vec![PathBuf::from(r"D:\odd;name")],

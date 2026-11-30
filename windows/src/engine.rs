@@ -18,6 +18,10 @@ pub enum Kind {
     Strata,
     LlamaCpp,
     Ollama,
+    /// Decision models: a state and a question in, option probabilities out, in one
+    /// forward pass. Same llama-server binary, another endpoint, and it runs beside a
+    /// chat server rather than instead of one - so it is not in the rotation.
+    SystemOne,
 }
 
 impl Kind {
@@ -28,6 +32,7 @@ impl Kind {
             Kind::Strata => "RustingStrata",
             Kind::LlamaCpp => "llama.cpp",
             Kind::Ollama => "ollama",
+            Kind::SystemOne => "System One",
         }
     }
 
@@ -36,6 +41,7 @@ impl Kind {
             "strata" => Some(Kind::Strata),
             "llamacpp" => Some(Kind::LlamaCpp),
             "ollama" => Some(Kind::Ollama),
+            "systemone" => Some(Kind::SystemOne),
             _ => None,
         }
     }
@@ -45,6 +51,7 @@ impl Kind {
             Kind::Strata => "strata",
             Kind::LlamaCpp => "llamacpp",
             Kind::Ollama => "ollama",
+            Kind::SystemOne => "systemone",
         }
     }
 }
@@ -135,6 +142,8 @@ pub fn models(kind: Kind, settings: &Settings) -> Vec<String> {
         Kind::Strata => preset::list(),
         Kind::LlamaCpp => ini_sections(&settings.preset_dir.join("models.ini")),
         Kind::Ollama => ollama_models(),
+        // its model is a file picked from the tree, not a name this list could hold
+        Kind::SystemOne => Vec::new(),
     }
 }
 
@@ -199,7 +208,38 @@ pub fn args(build: &Build, model: &str, port: u16, settings: &Settings) -> Vec<S
         }
         // ollama loads a model when a request names one; serve is all it takes.
         Kind::Ollama => vec!["serve".into()],
+        Kind::SystemOne => sysone_args(std::path::Path::new(model), port, 0, 0),
     }
+}
+
+/// A decision model needs none of what a chat server needs: no context length, no
+/// speculative decoding, no thinking. The layer count is the only tuning that matters,
+/// and 0 keeps it off the card entirely - which on a machine whose VRAM is already
+/// spoken for is the point.
+pub fn sysone_args(model: &std::path::Path, port: u16, ngl: i32, threads: u32) -> Vec<String> {
+    let name = model
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "decision".into());
+    let mut v = vec![
+        "--model".into(),
+        model.display().to_string(),
+        // without this it answers under its own full path
+        "--alias".into(),
+        name,
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "--metrics".into(),
+        "--gpu-layers".into(),
+        ngl.clamp(-1, 999).to_string(),
+    ];
+    // 0 means "whatever the build decides", which is what it does without the flag
+    if threads > 0 {
+        v.extend(["--threads".to_string(), threads.to_string()]);
+    }
+    v
 }
 
 pub fn env(build: &Build, port: u16) -> Vec<(String, String)> {
@@ -247,7 +287,7 @@ pub fn ini_args(path: &Path, model: &str) -> Vec<String> {
 pub fn rates(kind: Kind, line: &str) -> (Option<f32>, Option<f32>) {
     match kind {
         Kind::Strata => (crate::server::parse_prefill(line), crate::server::parse_decode(line)),
-        Kind::LlamaCpp | Kind::Ollama => {
+        Kind::LlamaCpp | Kind::Ollama | Kind::SystemOne => {
             let Some(rate) = tokens_per_second(line) else {
                 return (None, None);
             };
@@ -278,7 +318,7 @@ fn tokens_per_second(line: &str) -> Option<f32> {
 pub fn is_ready(kind: Kind, line: &str) -> bool {
     match kind {
         Kind::Strata => line.contains("] loaded "),
-        Kind::LlamaCpp => line.contains("listening on"),
+        Kind::LlamaCpp | Kind::SystemOne => line.contains("listening on"),
         Kind::Ollama => line.contains("Listening on"),
     }
 }
@@ -353,10 +393,30 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_model_is_launched_with_the_layers_and_nothing_else() {
+        let a = sysone_args(std::path::Path::new(r"D:\d1.gguf"), 8081, 0, 6);
+        assert!(a.windows(2).any(|w| w[0] == "--threads" && w[1] == "6"));
+        assert!(a.windows(2).any(|w| w[0] == "--alias" && w[1] == "d1"));
+        // and no --threads at all when it is left to the build
+        assert!(!sysone_args(std::path::Path::new("x"), 1, 0, 0).iter().any(|f| f == "--threads"));
+        assert!(a.windows(2).any(|w| w[0] == "--gpu-layers" && w[1] == "0"));
+        assert!(a.windows(2).any(|w| w[0] == "--port" && w[1] == "8081"));
+        // none of the chat flags, which this model has no use for
+        for flag in ["--ctx-size", "--jinja", "--flash-attn", "-c"] {
+            assert!(!a.iter().any(|x| x == flag), "{flag} has no business here");
+        }
+        // -1 is every layer on the card, anything lower is still -1
+        assert_eq!(sysone_args(std::path::Path::new("x"), 1, -5, 0).last().unwrap(), "-1");
+    }
+
+    #[test]
     fn every_kind_round_trips_through_its_key() {
         for k in Kind::ALL {
             assert_eq!(Kind::from_str(k.key()), Some(k));
         }
         assert_eq!(Kind::from_str("nope"), None);
+        // not in the rotation, but still named in both directions
+        assert_eq!(Kind::from_str("systemone"), Some(Kind::SystemOne));
+        assert!(!Kind::ALL.contains(&Kind::SystemOne));
     }
 }

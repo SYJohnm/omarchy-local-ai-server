@@ -59,7 +59,9 @@ pub enum State {
     Ready,
     Calibrating,
     /// Someone else's server is on the port; we did not start it and will not kill it.
-    Adopted,
+    Adopted(Kind),
+    /// The port is taken by something that is not a server we know.
+    Busy,
     Failed(String),
 }
 
@@ -92,6 +94,9 @@ pub struct Server {
     prompt_tokens: u32,
     /// Whose output we are reading, which decides how it is read.
     pub kind: Kind,
+    /// A server left behind by an earlier panel: its process, which we can still stop
+    /// even though we have neither its handle nor its output.
+    pub adopted_pid: Option<u32>,
 }
 
 pub fn exe() -> PathBuf {
@@ -114,12 +119,18 @@ pub fn port_is_taken(port: u16) -> bool {
 impl Server {
     pub fn new(port: u16) -> Self {
         let (tx, rx) = channel();
-        let state = if port_is_taken(port) { State::Adopted } else { State::Stopped };
+        // "taken" is not "a server": ask what is there before claiming to adopt it
+        let (state, adopted_pid) = match listening_kind(port) {
+            Some(kind) => (State::Adopted(kind), pid_on_port(port)),
+            None if port_is_taken(port) => (State::Busy, None),
+            None => (State::Stopped, None),
+        };
         Server {
             child: None,
             rx,
             tx,
             state,
+            adopted_pid,
             rate: 0.0,
             prefill: 0.0,
             log: Vec::new(),
@@ -131,8 +142,14 @@ impl Server {
         }
     }
 
+    /// Ours, or one we inherited and can still stop.
     pub fn running(&self) -> bool {
-        self.child.is_some()
+        self.child.is_some() || self.adopted_pid.is_some()
+    }
+
+    /// Running, but not by us: no pipes, so no rate and no state beyond what the port says.
+    pub fn is_adopted(&self) -> bool {
+        self.child.is_none() && self.adopted_pid.is_some()
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -155,6 +172,27 @@ impl Server {
         self.start(build, args, env, State::Loading);
     }
 
+    /// A decision model: the same llama-server binary, its own port and layer count.
+    pub fn serve_decision(
+        &mut self,
+        exe: &std::path::Path,
+        model: &std::path::Path,
+        port: u16,
+        ngl: i32,
+        threads: u32,
+    ) {
+        if self.child.is_some() {
+            return;
+        }
+        let build = Build {
+            kind: Kind::SystemOne,
+            path: exe.to_path_buf(),
+            name: "systemone".into(),
+        };
+        let args = engine::sysone_args(model, port, ngl, threads);
+        self.start(&build, args, Vec::new(), State::Loading);
+    }
+
     /// Only RustingStrata measures itself; the others have nothing to calibrate.
     pub fn calibrate(&mut self, build: &Build, model: &str) {
         if self.child.is_some() || build.kind != Kind::Strata {
@@ -172,6 +210,7 @@ impl Server {
         self.log.clear();
         self.history.clear();
         self.experts = None;
+        self.adopted_pid = None;
         self.reading = None;
         self.prompt_tokens = 0;
         self.rate = 0.0;
@@ -238,6 +277,10 @@ impl Server {
         if let Some(c) = self.child.as_mut() {
             c.kill().ok();
             c.wait().ok();
+        }
+        // one we inherited: no handle, but the process is there to be ended
+        if let Some(pid) = self.adopted_pid.take() {
+            terminate(pid);
         }
         self.child = None;
         self.state = State::Stopped;
@@ -397,6 +440,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_real_server_is_adopted() {
+        let strata = r#"{"build_info":"rustingstrata 1.4.4","model_alias":"Qwen"}"#;
+        let llama = r#"{"build_info":"b6421-ac3f1","default_generation_settings":{}}"#;
+        assert_eq!(kind_from_props(strata), Some(Kind::Strata));
+        assert_eq!(kind_from_props(llama), Some(Kind::LlamaCpp));
+        // a web server on the same port is not a model server
+        assert_eq!(kind_from_props("<!doctype html><title>hello</title>"), None);
+        assert_eq!(kind_from_props(""), None);
+    }
+
+    #[test]
     fn reads_how_many_experts_the_card_took() {
         let plan = "[12:02:19] plan: weights+state+scratch 2784 MB (KV 1038 MB for 100000 tokens, prefill 518 MB), expert slots 3690 MB, resident experts 2826/10240";
         assert_eq!(parse_experts(plan), Some((2826, 10240)));
@@ -415,5 +469,109 @@ mod tests {
             Some(State::Ready)
         );
         assert_eq!(parse_state(Kind::LlamaCpp, "[12:02:20] loaded x"), None);
+    }
+}
+
+/// One bare HTTP GET, because asking what is on a port is not worth a client crate.
+fn get(port: u16, path: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut sock = TcpStream::connect_timeout(
+        &([127, 0, 0, 1], port).into(),
+        Duration::from_millis(300),
+    )
+    .ok()?;
+    sock.set_read_timeout(Some(Duration::from_millis(700))).ok()?;
+    sock.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .ok()?;
+    let mut body = Vec::new();
+    // a few KB is plenty: what identifies the engine is in the first object
+    sock.take(4096).read_to_end(&mut body).ok()?;
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Which engine is already listening, if the thing on the port is one at all. A port
+/// being taken is not the same as a server being there: without this the panel adopts
+/// whatever happens to be bound, and says it is a model server.
+pub fn listening_kind(port: u16) -> Option<Kind> {
+    if let Some(body) = get(port, "/props") {
+        if let Some(k) = kind_from_props(&body) {
+            return Some(k);
+        }
+    }
+    get(port, "/api/version")
+        .filter(|b| b.contains("\"version\""))
+        .map(|_| Kind::Ollama)
+}
+
+/// `/props` carries a build_info line; RustingStrata names itself in it, and llama.cpp
+/// and the decision models answer the same route from the same code.
+pub fn kind_from_props(body: &str) -> Option<Kind> {
+    if !body.contains("build_info") {
+        return None;
+    }
+    if body.to_lowercase().contains("rustingstrata") {
+        Some(Kind::Strata)
+    } else {
+        Some(Kind::LlamaCpp)
+    }
+}
+
+/// Who is listening on a loopback port. A panel that was killed outright leaves its
+/// server behind, and the next panel has neither its handle nor its pipes - but the
+/// process is still there to be found, and found means it can be stopped.
+pub fn pid_on_port(port: u16) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    unsafe {
+        let mut size: u32 = 0;
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetExtendedTcpTable(
+            buf.as_mut_ptr() as *mut _,
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        ) != 0
+        {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        rows.iter()
+            // the port is big-endian in the table, and only the low half is the port
+            .find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port)
+            .map(|r| r.dwOwningPid)
+    }
+}
+
+/// Stop a process we did not start. Nothing gentler is available: a console program
+/// with no console of ours cannot be sent Ctrl+C from here.
+pub fn terminate(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(h, 1) != 0;
+        CloseHandle(h);
+        ok
     }
 }

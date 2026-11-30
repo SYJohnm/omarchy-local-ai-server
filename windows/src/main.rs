@@ -52,7 +52,9 @@ enum Tab {
     Server,
     Model,
     Tuning,
+    Decision,
     Settings,
+    Log,
 }
 
 /// What a row edits when it is typed into.
@@ -83,10 +85,14 @@ pub enum Pick {
     LlamaDir,
     ModelDir,
     Fork,
+    /// The decision model's own GGUF, picked as a file.
+    SysoneModel,
 }
 
 pub struct AppState {
     pub server: Server,
+    /// The decision model, which runs beside the chat server rather than instead of it.
+    pub decision: Server,
     pub probe: stats::Probe,
     pub window: Option<WindowHandle<Sheet>>,
     pub opened_at: Option<Instant>,
@@ -167,6 +173,12 @@ impl AppState {
             Pick::LlamaDir => self.settings.llama_dirs.first().cloned(),
             Pick::ModelDir => self.model_dirs().first().cloned(),
             Pick::Fork => self.settings.llama_dirs.first().cloned(),
+            Pick::SysoneModel => self
+                .settings
+                .sysone_model
+                .as_ref()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                .or_else(|| self.model_dirs().first().cloned()),
         };
         std::thread::spawn(move || {
             let mut d = rfd::FileDialog::new();
@@ -175,6 +187,11 @@ impl AppState {
             }
             // several at a time: models and forks are rarely all in one place
             let got = match what {
+                Pick::SysoneModel => d
+                    .set_title("Pick a decision model")
+                    .add_filter("gguf", &["gguf"])
+                    .pick_file()
+                    .map(|p| vec![p]),
                 Pick::Fork => d
                     .set_title("Pick server binaries")
                     .add_filter("server", &["exe"])
@@ -193,10 +210,17 @@ impl AppState {
             if got.is_empty() {
                 continue;
             }
+            if what == Pick::SysoneModel {
+                self.settings.sysone_model = got.into_iter().next();
+                self.settings.save();
+                self.say("decision model set");
+                continue;
+            }
             let list = match what {
                 Pick::LlamaDir => &mut self.settings.llama_dirs,
-                Pick::ModelDir => &mut self.settings.model_dirs,
                 Pick::Fork => &mut self.settings.forks,
+                // SysoneModel was taken above; it is one file, not a list
+                Pick::ModelDir | Pick::SysoneModel => &mut self.settings.model_dirs,
             };
             let before = list.len();
             for path in got {
@@ -233,7 +257,7 @@ impl AppState {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0)
             }
-            Kind::Ollama => 0,
+            Kind::Ollama | Kind::SystemOne => 0,
         };
         harness::Target {
             base_url: format!("http://127.0.0.1:{}/v1", self.settings.port),
@@ -267,6 +291,37 @@ impl AppState {
         }
     }
 
+    /// The binary the decision model runs on: the one named in settings, else the
+    /// first llama.cpp build this machine has, since it is the same server.
+    fn sysone_build(&self) -> Option<Build> {
+        if let Some(named) = self
+            .settings
+            .sysone_build
+            .as_ref()
+            .and_then(|p| self.builds.iter().find(|b| &b.path == p).cloned())
+        {
+            return Some(named);
+        }
+        // Decision models are in architectures only recent builds know - an older one
+        // refuses the file outright - so the default is the newest binary, not the
+        // first in the list.
+        self.builds
+            .iter()
+            .filter(|b| b.kind == Kind::LlamaCpp)
+            .max_by_key(|b| std::fs::metadata(&b.path).and_then(|m| m.modified()).ok())
+            .cloned()
+    }
+
+    fn start_decision(&mut self) {
+        let (Some(build), Some(model)) = (self.sysone_build(), self.settings.sysone_model.clone())
+        else {
+            return;
+        };
+        let s = &self.settings;
+        let (port, ngl, threads) = (s.sysone_port, s.sysone_ngl, s.sysone_threads);
+        self.decision.serve_decision(&build.path, &model, port, ngl, threads);
+    }
+
     fn start(&mut self) {
         let Some(build) = self.build.clone() else { return };
         let (model, port) = (self.model.clone(), self.settings.port);
@@ -289,6 +344,8 @@ pub struct Sheet {
     /// Which folders of found models are unfolded.
     open_groups: std::collections::HashSet<String>,
     editing: Option<Editing>,
+    /// Whose output the Log page is showing.
+    log_decision: bool,
 }
 
 impl Sheet {
@@ -303,13 +360,14 @@ impl Sheet {
             tab: Tab::Server,
             open_groups: std::collections::HashSet::new(),
             editing: None,
+            log_decision: false,
         }
     }
 
     fn tone(theme: &Theme, state: &State) -> u32 {
         match state {
             State::Ready | State::Loading => theme.accent,
-            State::Calibrating | State::Adopted => theme.warn,
+            State::Calibrating | State::Adopted(_) | State::Busy => theme.warn,
             State::Failed(_) => 0xd2_4646,
             State::Stopped => theme.quiet(),
         }
@@ -321,7 +379,8 @@ impl Sheet {
             State::Ready => "running".into(),
             State::Loading => "loading".into(),
             State::Calibrating => "calibrating".into(),
-            State::Adopted => "adopted".into(),
+            State::Adopted(k) => format!("{} adopted", k.label()),
+            State::Busy => "port busy".into(),
             State::Failed(_) => "failed".into(),
             State::Stopped => "stopped".into(),
         }
@@ -644,6 +703,12 @@ impl Sheet {
                             s.settings.port = p;
                         }
                     }
+                    "sysone_port" => {
+                        if let Ok(p) = text.parse() {
+                            s.settings.sysone_port = p;
+                        }
+                    }
+                    "sysone_threads" => s.settings.sysone_threads = text.parse().unwrap_or(0),
                     "accent" => {
                         s.settings.accent =
                             u32::from_str_radix(text.trim_start_matches('#'), 16).ok();
@@ -734,7 +799,7 @@ impl Sheet {
                 s.server.running(),
                 s.settings.port,
                 s.server.prefill,
-                s.server.state == State::Adopted,
+                matches!(s.server.state, State::Adopted(_) | State::Busy),
                 s.builds_here().len(),
             )
         };
@@ -772,10 +837,11 @@ impl Sheet {
             .children(running.then(|| self.gauges()))
             .children(adopted.then(|| {
                 div().pt(px(4.0)).text_size(px(11.0)).opacity(0.55).child(
-                    "Something already listens on this port. It was not started here, so it is left alone.",
+                    "Something else already answers on this port. It was not started here, so it is left alone.",
                 )
             }))
             .child(self.harness_row(cx))
+            .child(self.decision_line(cx))
             .into_any_element()
     }
 
@@ -818,6 +884,185 @@ impl Sheet {
             );
         }
         row
+    }
+
+    /// On the Server page the decision model is a line: is it up, and which one. Its
+    /// settings are a page of their own, because they have nothing to do with the chat
+    /// server's - a different binary, a different port, a different kind of model.
+    fn decision_line(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let (state, model, running, port) = {
+            let s = self.state.borrow();
+            (
+                s.decision.state.clone(),
+                s.settings.sysone_model.clone(),
+                s.decision.running(),
+                s.settings.sysone_port,
+            )
+        };
+        let name = model
+            .as_ref()
+            .map(|p| preset::middle(&preset::file_name(p), 22))
+            .unwrap_or_else(|| "not set".into());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .pt(px(6.0))
+            .child(div().h(px(1.0)).bg(rgb(t.rule())))
+            .child(
+                div()
+                    .id("decision-line")
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .py(px(2.0))
+                    .px(px(4.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = Tab::Decision;
+                        cx.notify();
+                    }))
+                    .child(div().opacity(0.55).child("decision"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().opacity(0.6).text_size(px(11.0)).child(name))
+                            .child(div().size(px(6.0)).rounded_full().bg(rgb(Sheet::tone(&t, &state))))
+                            .child(div().opacity(0.8).text_size(px(11.0)).child(if running {
+                                format!(":{port}")
+                            } else {
+                                Sheet::status_text(&state, 0.0)
+                            })),
+                    ),
+            )
+    }
+
+    /// Everything the decision model has of its own. It shares the llama-server binary
+    /// with llama.cpp and nothing else: its own build, because only recent ones know
+    /// these architectures, and its own layer count, because the card is usually full.
+    fn decision_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let (state, model, ngl, port, threads, running, build, builds) = {
+            let s = self.state.borrow();
+            (
+                s.decision.state.clone(),
+                s.settings.sysone_model.clone(),
+                s.settings.sysone_ngl,
+                s.settings.sysone_port,
+                s.settings.sysone_threads,
+                s.decision.running(),
+                s.sysone_build(),
+                s.builds.iter().filter(|b| b.kind == Kind::LlamaCpp).count(),
+            )
+        };
+        let size = model
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| preset::human_size(m.len()))
+            .unwrap_or_else(|| "missing".into());
+        let name = model
+            .as_ref()
+            .map(|p| preset::middle(&preset::file_name(p), 26))
+            .unwrap_or_else(|| "none".into());
+        let build_name: SharedString = build
+            .as_ref()
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| "no build".into())
+            .into();
+        let _ = running;
+
+        div()
+            .flex()
+            .flex_col()
+            .child(self.fact("state", Sheet::status_text(&state, 0.0)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().h(px(1.0)).bg(rgb(t.rule())))
+                    .child(
+                        div()
+                            .id("dec-model")
+                            .flex()
+                            .justify_between()
+                            .gap_3()
+                            .py(px(2.0))
+                            .px(px(4.0))
+                            .rounded(px(6.0))
+                            .text_size(px(12.0))
+                            .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.borrow_mut().browse(Pick::SysoneModel);
+                                cx.notify();
+                            }))
+                            .child(div().opacity(0.85).child("model"))
+                            .child(div().text_color(rgb(t.accent)).child(name)),
+                    ),
+            )
+            .child(self.fact("size", size))
+            .child(self.choice("dec-build", "build", build_name, cx, move |this, _| {
+                let mut s = this.state.borrow_mut();
+                let here: Vec<_> = s.builds.iter().filter(|b| b.kind == Kind::LlamaCpp).cloned().collect();
+                if here.len() > 1 {
+                    let at = s.sysone_build().map(|b| b.path);
+                    let i = here.iter().position(|b| Some(&b.path) == at.as_ref()).unwrap_or(0);
+                    s.settings.sysone_build = Some(here[(i + 1) % here.len()].path.clone());
+                    s.settings.save();
+                    if s.decision.running() {
+                        s.decision.stop();
+                        s.start_decision();
+                    }
+                }
+            }))
+            .child(self.choice(
+                "dec-ngl",
+                "layers",
+                if ngl == 0 { "cpu" } else { "gpu" },
+                cx,
+                move |this, _| {
+                    let mut s = this.state.borrow_mut();
+                    s.settings.sysone_ngl = if s.settings.sysone_ngl == 0 { -1 } else { 0 };
+                    s.settings.save();
+                    if s.decision.running() {
+                        s.decision.stop();
+                        s.start_decision();
+                    }
+                },
+            ))
+            .child(self.edit_row(
+                "dec-port",
+                "port",
+                port.to_string(),
+                Field::Setting("sysone_port"),
+                cx,
+            ))
+            .child(self.edit_row(
+                "dec-threads",
+                "threads",
+                if threads == 0 { String::new() } else { threads.to_string() },
+                Field::Setting("sysone_threads"),
+                cx,
+            ))
+            .child(self.fact("endpoint", format!("127.0.0.1:{port}/v1/systemone")))
+            // no keys of its own: the footer is about whatever page is open
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .text_size(px(10.0))
+                    .opacity(0.45)
+                    .child(if builds == 0 {
+                        "no llama.cpp build: a decision model runs on the same server".to_string()
+                    } else {
+                        "a state and a question in, option probabilities out: one forward pass, no tokens".to_string()
+                    }),
+            )
+            .into_any_element()
     }
 
     /// Every model this engine can be asked for, and which one is loaded.
@@ -957,6 +1202,50 @@ impl Sheet {
     }
 
     /// The panel's own settings, so none of them needs the file opened.
+    /// What the server said, newest last. The panel keeps the last few hundred lines of
+    /// each, which is what makes a failed load readable after the fact.
+    fn log_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let (lines, has_decision) = {
+            let s = self.state.borrow();
+            let from = if self.log_decision { &s.decision } else { &s.server };
+            (from.log.clone(), s.settings.sysone_model.is_some())
+        };
+        let mut head = div().flex().gap(px(4.0)).pb(px(4.0));
+        if has_decision {
+            for (i, (label, decision)) in [("chat", false), ("decision", true)].iter().enumerate() {
+                let d = *decision;
+                head = head.child(self.index_tab(("logsrc", i), *label, self.log_decision == d, cx, move |this, _| {
+                    this.log_decision = d;
+                }));
+            }
+        }
+        let body = if lines.is_empty() {
+            div()
+                .text_size(px(11.0))
+                .opacity(0.4)
+                .child("nothing yet: the log starts when the server does")
+                .into_any_element()
+        } else {
+            div()
+                .id("log")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .text_size(px(10.0))
+                .opacity(0.75)
+                .children(lines.into_iter().map(|l| {
+                    let urgent = l.contains("rror") || l.contains("warning");
+                    div()
+                        .when(urgent, |d| d.text_color(rgb(t.warn)))
+                        .child(l)
+                }))
+                .into_any_element()
+        };
+        div().flex().flex_col().size_full().child(head).child(body).into_any_element()
+    }
+
     /// The panel's own settings, so none of them needs a file opened. A list is one
     /// row an entry, each with the mark that takes it off the page, under a header that
     /// adds to it - by hand or through Explorer, which takes several at a time.
@@ -1178,7 +1467,7 @@ impl Sheet {
                 }
                 col.into_any_element()
             }
-            Kind::Ollama => div()
+            Kind::Ollama | Kind::SystemOne => div()
                 .text_size(px(12.0))
                 .opacity(0.55)
                 .child("ollama keeps a model's settings in its own Modelfile; there is nothing to set here.")
@@ -1204,6 +1493,20 @@ impl Render for Sheet {
             )
         };
         let tone = Sheet::tone(&t, &state);
+        // The keys act on the server the page is about, so there are never two Starts
+        // on screen meaning different things.
+        let on_decision = self.tab == Tab::Decision;
+        let (key_running, key_can_start) = {
+            let s = self.state.borrow();
+            if on_decision {
+                (
+                    s.decision.running(),
+                    s.sysone_build().is_some() && s.settings.sysone_model.is_some(),
+                )
+            } else {
+                (s.server.running(), s.build.is_some() && !s.model.is_empty())
+            }
+        };
         // What just happened, for a few seconds, wherever it happened.
         let note = {
             let s = self.state.borrow();
@@ -1216,15 +1519,19 @@ impl Render for Sheet {
             Tab::Server => self.server_page(cx),
             Tab::Model => self.model_page(cx),
             Tab::Tuning => self.tuning_page(cx),
+            Tab::Decision => self.decision_page(cx),
             Tab::Settings => self.settings_page(cx),
+            Tab::Log => self.log_page(cx),
         };
         let tabs = [
             (Tab::Server, "Server"),
             (Tab::Model, "Model"),
             (Tab::Tuning, "Tuning"),
+            (Tab::Decision, "Decision"),
             (Tab::Settings, "Settings"),
+            (Tab::Log, "Log"),
         ];
-        let mut tab_row = div().flex().gap(px(4.0)).pb(px(4.0));
+        let mut tab_row = div().flex().flex_wrap().gap(px(4.0)).pb(px(4.0));
         for (i, (tab, label)) in tabs.into_iter().enumerate() {
             let current = self.tab == tab;
             tab_row = tab_row.child(self.index_tab(("tab", i), label, current, cx, move |this, _| {
@@ -1345,7 +1652,7 @@ impl Render for Sheet {
                                     ),
                             )
                             .child(tab_row)
-                            .child(div().flex_1().overflow_hidden().child(page))
+                            .child(div().id("page").flex_1().overflow_y_scroll().child(page))
                             .child(
                                 div()
                                     .flex()
@@ -1353,16 +1660,18 @@ impl Render for Sheet {
                                     .pt(px(4.0))
                                     .child(self.key(
                                         "startstop",
-                                        if running { "Stop" } else { "Start" },
-                                        !running,
-                                        running || (build.is_some() && !model.is_empty()),
+                                        if key_running { "Stop" } else { "Start" },
+                                        !key_running,
+                                        key_running || key_can_start,
                                         cx,
                                         |this, _| {
+                                            let decision = this.tab == Tab::Decision;
                                             let mut s = this.state.borrow_mut();
-                                            if s.server.running() {
-                                                s.server.stop();
-                                            } else {
-                                                s.start();
+                                            match (decision, s.decision.running(), s.server.running()) {
+                                                (true, true, _) => s.decision.stop(),
+                                                (true, false, _) => s.start_decision(),
+                                                (false, _, true) => s.server.stop(),
+                                                (false, _, false) => s.start(),
                                             }
                                         },
                                     ))
@@ -1370,7 +1679,7 @@ impl Render for Sheet {
                                         "calibrate",
                                         format!("{} Calibrate", icon::REFRESH),
                                         false,
-                                        !running && strata && build.is_some(),
+                                        !on_decision && !running && strata && build.is_some(),
                                         cx,
                                         |this, _| {
                                             let mut s = this.state.borrow_mut();
@@ -1380,10 +1689,22 @@ impl Render for Sheet {
                                             }
                                         },
                                     ))
-                                    .child(self.key("chat", "Chat", false, running, cx, |this, _| {
-                                        let port = this.state.borrow().settings.port;
-                                        open_url(&format!("http://127.0.0.1:{port}/"));
-                                    })),
+                                    .child(self.key(
+                                        "chat",
+                                        if on_decision { "Log" } else { "Chat" },
+                                        false,
+                                        if on_decision { true } else { running },
+                                        cx,
+                                        |this, _| {
+                                            if this.tab == Tab::Decision {
+                                                this.log_decision = true;
+                                                this.tab = Tab::Log;
+                                                return;
+                                            }
+                                            let port = this.state.borrow().settings.port;
+                                            open_url(&format!("http://127.0.0.1:{port}/"));
+                                        },
+                                    )),
                             )
                             .children(note.map(|n| {
                                 div()
@@ -1496,6 +1817,7 @@ fn main() {
         let models = engine::models(kind, &settings);
         let state = Rc::new(RefCell::new(AppState {
             server: Server::new(settings.port),
+            decision: Server::new(settings.sysone_port),
             probe: stats::Probe::new(),
             window: None,
             opened_at: None,
@@ -1536,6 +1858,7 @@ fn main() {
             let (tooltip, color, pose, uneaten, running) = {
                 let mut s = st.borrow_mut();
                 s.server.tick();
+                s.decision.tick();
                 s.take_picked();
                 let pid = s.server.pid().unwrap_or(0);
                 s.probe.watch(pid);
