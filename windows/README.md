@@ -5,9 +5,16 @@ nor its settings need a terminal window left open.
 
 This is not a port of the Omarchy widget: QML, Quickshell, systemd user units and the
 bash/python probes have no Windows counterpart. It is the same idea rebuilt on
-[gpui](https://crates.io/crates/gpui), and it drives **RustingStrata** rather than
-llama.cpp, because that is the engine that runs these MoE models on a card too small
-for them.
+[gpui](https://crates.io/crates/gpui).
+
+It drives **RustingStrata**, **llama.cpp** and **ollama**, and every build of each it
+can find: the RustingStrata and ollama installers' folders, each checkout under
+`llama_dir`, whatever is on PATH, and any binary named in `forks`. A build is listed by
+the name of the folder it sits in, so three llama.cpp checkouts read as `beellama`,
+`llamacpp` and `upstream-b12681` rather than three identical paths. The engine is the
+index tab on the sheet and a click takes the next one; the build is a row on the Server
+page. Nothing found by scanning is run until it is the one selected — there is no bwrap
+here to sandbox a `--version` probe with, so nothing is probed merely for being found.
 
 ## What it looks like
 
@@ -16,11 +23,14 @@ holds Start, Stop, **Start on login** and Quit. A left click drops a sheet above
 notification area, which goes away as soon as you look elsewhere:
 
 - the engine on an index tab, quiet while stopped, in the accent while running
-- the model, what it is doing, and the endpoint
-- **context** and **kv cache**: one click commits the next value and reloads
-- gauges while it runs: how much of the model the card carries, then VRAM, CPU and the
-  rate against its own best
-- Start / Stop, Calibrate, and the chat page
+- the model and what it is doing, always in view
+- three pages, which read before they edit:
+  - **Server** — engine, build, endpoint, prefill, and while it runs the gauges: how
+    much of the model the card carries, then VRAM, CPU and the rate against its own best
+  - **Model** — every model this engine offers, the loaded one ticked
+  - **Tuning** — the knobs. **context** and **kv cache** commit the next value on a
+    click and reload; the rest of the preset is listed under them
+- Start / Stop, Calibrate (RustingStrata only), and the chat page
 - `Edit preset` and `Settings`, for everything the sheet does not show
 
 It is drawn the way `Panel.qml` draws: paper with a hard offset shadow, rows ruled
@@ -32,7 +42,7 @@ light/dark mode, both read from the registry.
 
 | What | Where |
 |---|---|
-| A model's settings | `strata-<name>.toml` in the preset folder |
+| A model's settings | `strata-<name>.toml`, or `models.ini` for llama.cpp |
 | The panel's own | `%APPDATA%\local-ai-server\settings.ini` |
 | Start on login | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with `--background` |
 
@@ -44,9 +54,13 @@ apart: calibrate from either and both see the result.
 
 ```ini
 preset_dir = C:\Users\you\models
-port = 8080
-accent = system      ; or #0078d4
-theme = system       ; or dark, or light
+llama_dir  = C:\Users\you\someProjects\llamacpp
+forks      =                 ; extra binaries, separated by ;
+engine     = strata          ; or llamacpp, or ollama
+build      = auto            ; or the full path to one
+port       = 8080
+accent     = system          ; or #0078d4
+theme      = system          ; or dark, or light
 ```
 
 ## Build
@@ -69,9 +83,18 @@ writes the Run key itself.
 - A Nerd Font for the icons. JetBrainsMono Nerd Font is what it asks for, as on Omarchy.
 - `nvidia-smi` on PATH for the VRAM gauge; without it that one bar stays empty.
 
+## Notes
+
+- llama.cpp is launched as one server, not through `--models-preset`: that flag only
+  works in router mode, and the child the router spawns cannot create a CUDA context on
+  this machine (`cudaMemGetInfo failed (out of memory)`) while the same binary run
+  directly is fine. The panel builds the very flags the router would have passed it,
+  `[*]` first and the model's own section over them.
+- Calibration is RustingStrata's; the other two have nothing to measure.
+- ollama keeps a model's settings in its own Modelfile, so its Tuning page is empty.
+
 ## Not here yet
 
-- Only RustingStrata. llama.cpp's router mode cannot create a CUDA context on this
-  machine, so it is not wired up.
 - No log window: `Show log` lives in the Omarchy panel, not yet in the sheet.
-- No tooltips on the rows.
+- No tooltips on the rows, and no inline editing: a value with a fixed set cycles on a
+  click, anything else is edited in the file.
