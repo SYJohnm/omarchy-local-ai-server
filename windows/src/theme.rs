@@ -80,3 +80,53 @@ mod tests {
         assert_ne!(Theme::system(None, Some(true)).text, Theme::system(None, Some(false)).text);
     }
 }
+
+/// The QML tints every surface by laying ink over the background at a low alpha
+/// (`Qt.tint(bg, Qt.alpha(ink, a))`). Same blend here, so the greys match.
+pub fn tint(bg: u32, ink: u32, a: f32) -> u32 {
+    let mix = |s: u32, d: u32| {
+        let (s, d) = (s as f32, d as f32);
+        ((d * (1.0 - a) + s * a).round() as u32).min(255)
+    };
+    let (ir, ig, ib) = ((ink >> 16) & 0xff, (ink >> 8) & 0xff, ink & 0xff);
+    let (br, bg_, bb) = ((bg >> 16) & 0xff, (bg >> 8) & 0xff, bg & 0xff);
+    (mix(ir, br) << 16) | (mix(ig, bg_) << 8) | mix(ib, bb)
+}
+
+impl Theme {
+    /// Paper: the sheet the rows are printed on.
+    pub fn paper(&self) -> u32 {
+        tint(self.bg, self.text, 0.06)
+    }
+    /// The tab of a sheet that is not running: present, not calling for attention.
+    pub fn quiet(&self) -> u32 {
+        tint(self.paper(), self.text, 0.45)
+    }
+    pub fn rule(&self) -> u32 {
+        tint(self.bg, self.text, 0.12)
+    }
+    pub fn edge(&self) -> u32 {
+        tint(self.bg, self.text, 0.28)
+    }
+    pub fn key_face(&self, hover: bool) -> u32 {
+        tint(self.bg, self.text, if hover { 0.22 } else { 0.12 })
+    }
+    pub fn key_edge(&self) -> u32 {
+        tint(self.bg, self.text, 0.40)
+    }
+}
+
+#[cfg(test)]
+mod tint_tests {
+    use super::*;
+
+    #[test]
+    fn tint_moves_from_the_background_towards_the_ink() {
+        assert_eq!(tint(0x000000, 0xffffff, 0.0), 0x000000);
+        assert_eq!(tint(0x000000, 0xffffff, 1.0), 0xffffff);
+        assert_eq!(tint(0x000000, 0xffffff, 0.5), 0x808080);
+        // a 6% tint of white ink on a near-black panel stays dark but is not the background
+        let p = tint(0x111316, 0xe6e8ea, 0.06);
+        assert!(p > 0x111316 && p < 0x303030);
+    }
+}

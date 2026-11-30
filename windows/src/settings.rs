@@ -103,7 +103,7 @@ pub fn set_start_on_login(on: bool) -> std::io::Result<()> {
     let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_WRITE)?;
     if on {
         let exe = std::env::current_exe()?;
-        key.set_value(RUN_VALUE, &format!("\"{}\"", exe.display()))
+        key.set_value(RUN_VALUE, &format!("\"{}\" --background", exe.display()))
     } else {
         match key.delete_value(RUN_VALUE) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

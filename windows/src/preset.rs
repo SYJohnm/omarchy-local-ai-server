@@ -91,9 +91,30 @@ pub fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// A name too long for the row keeps its end, where the quantisation is, rather than its
+/// start, which every file in the folder shares.
+pub fn tail(name: &str, budget: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= budget {
+        return name.to_string();
+    }
+    let keep: String = chars[chars.len() - (budget - 1)..].iter().collect();
+    format!("…{keep}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_name_keeps_its_end() {
+        assert_eq!(tail("short.gguf", 30), "short.gguf");
+        let long = "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ3_M.gguf";
+        let cut = tail(long, 30);
+        assert_eq!(cut.chars().count(), 30);
+        assert!(cut.ends_with("IQ3_M.gguf"), "the quantisation must survive the cut");
+        assert!(cut.starts_with('…'));
+    }
 
     #[test]
     fn edits_one_key_and_leaves_the_file_alone() {

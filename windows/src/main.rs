@@ -1,515 +1,568 @@
-//! Local AI Server, Windows panel. Same job as the Omarchy bar widget: run and tune a
-//! local inference server without a terminal, and without a console window ever showing.
-//! The engine is RustingStrata; its settings are the strata-<name>.toml presets that
-//! `rustingstrata --preset` and `calibrate --preset` already read and write.
+//! Local AI Server, Windows. A tool in the tray, not an application you go and open: the
+//! icon carries the state and the rate, and a left click drops a small sheet above the
+//! notification area with the few things worth changing without a terminal. Anything
+//! past that is the preset file, which is also what the command line reads.
+//!
+//! The sheet is drawn the way the Omarchy panel draws: paper with a hard offset shadow,
+//! an index tab naming the engine, ruled rows, and keys that sink into their shadow.
+//! The colours are the system's - there the shell theme, here the Windows accent.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod preset;
 mod server;
 mod settings;
 mod theme;
+mod tray;
 
-use std::time::Duration;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, SharedString, Timer,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, point, prelude::*, px, rgb, size, App, Application, Bounds, Context, SharedString, Timer,
+    Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use server::{Server, State};
 use settings::Settings;
 use theme::Theme;
 
 const FONT: &str = "JetBrainsMono NF";
+const FLYOUT: (f32, f32) = (360.0, 330.0);
 
 /// The plugin's icon set, same nf-fa-* codepoints as Panel.qml.
 mod icon {
-    pub const CHECK: &str = "\u{f00c}";
     pub const REFRESH: &str = "\u{f021}";
-    pub const CHEVRON: &str = "\u{f078}";
     pub const WARNING: &str = "\u{f071}";
 }
 
 const CTX_CHOICES: [u32; 4] = [8192, 32768, 65536, 100000];
 const KV_CHOICES: [&str; 4] = ["f16", "q8", "q4", "q2"];
 
-#[derive(PartialEq, Clone, Copy)]
-enum Tab {
-    Server,
-    Model,
-    Tuning,
+pub struct AppState {
+    pub server: Server,
+    pub window: Option<WindowHandle<Sheet>>,
+    pub opened_at: Option<Instant>,
+    pub settings: Settings,
+    pub model: String,
 }
 
-struct Panel {
+impl AppState {
+    fn preset(&self) -> std::path::PathBuf {
+        preset::path(&self.model)
+    }
+    fn start(&mut self) {
+        let (p, port) = (self.preset(), self.settings.port);
+        self.server.serve(&p, port);
+    }
+    fn restart_if_running(&mut self) {
+        if self.server.running() {
+            self.server.stop();
+            self.start();
+        }
+    }
+}
+
+pub struct Sheet {
+    state: Rc<RefCell<AppState>>,
     theme: Theme,
-    settings: Settings,
-    tab: Tab,
-    model: String,
     models: Vec<String>,
-    server: Server,
-    show_log: bool,
 }
 
-impl Panel {
-    fn new() -> Self {
-        let settings = Settings::load();
-        let models = preset::list();
-        let model = models.first().cloned().unwrap_or_default();
-        let server = Server::new(settings.port);
-        Panel {
-            theme: Theme::system(settings.accent, settings.dark),
-            tab: Tab::Server,
-            model,
-            models,
-            server,
-            show_log: false,
-            settings,
+impl Sheet {
+    fn new(state: Rc<RefCell<AppState>>) -> Self {
+        let (accent, dark) = {
+            let s = state.borrow();
+            (s.settings.accent, s.settings.dark)
+        };
+        Sheet {
+            state,
+            theme: Theme::system(accent, dark),
+            models: preset::list(),
         }
     }
 
-    fn status_color(&self) -> u32 {
-        match self.server.state {
-            State::Ready => self.theme.ok,
-            State::Loading => self.theme.accent,
-            State::Calibrating => self.theme.warn,
-            State::Adopted => self.theme.warn,
+    fn tone(theme: &Theme, state: &State) -> u32 {
+        match state {
+            State::Ready => theme.accent,
+            State::Loading => theme.accent,
+            State::Calibrating | State::Adopted => theme.warn,
             State::Failed(_) => 0xd2_4646,
-            State::Stopped => self.theme.muted,
+            State::Stopped => theme.quiet(),
         }
     }
 
-    fn status_text(&self) -> String {
-        match &self.server.state {
-            State::Ready if self.server.rate > 0.0 => {
-                format!("Running · {:.1} tok/s", self.server.rate)
-            }
-            State::Ready => "Running".into(),
-            State::Loading => "Loading".into(),
-            State::Calibrating => "Calibrating".into(),
-            State::Adopted => "Adopted".into(),
-            State::Failed(_) => "Failed".into(),
-            State::Stopped => "Stopped".into(),
+    pub fn status_text(state: &State, rate: f32) -> String {
+        match state {
+            State::Ready if rate > 0.0 => format!("{rate:.1} tok/s"),
+            State::Ready => "running".into(),
+            State::Loading => "loading".into(),
+            State::Calibrating => "calibrating".into(),
+            State::Adopted => "adopted".into(),
+            State::Failed(_) => "failed".into(),
+            State::Stopped => "stopped".into(),
         }
     }
 
-    fn tick(&mut self) {
-        self.server.tick();
-    }
-
-    // --- small building blocks, shaped like the plugin's panel -------------
-
-    fn text_button(
-        &self,
-        id: &'static str,
-        label: impl Into<SharedString>,
-        enabled: bool,
-        cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Panel, &mut Context<Panel>) + 'static,
-    ) -> impl IntoElement {
-        let t = self.theme;
-        div()
-            .id(id)
-            .px_2()
-            .py(px(2.0))
-            .rounded_sm()
-            .text_color(if enabled { rgb(t.accent) } else { rgb(t.muted) })
-            .child(label.into())
-            .when(enabled, |d| {
-                d.hover(|s| s.bg(rgb(t.panel)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        on_click(this, cx);
-                        cx.notify();
-                    }))
-            })
-    }
-
-    /// label · · · · · value
-    fn row(
-        &self,
-        label: impl Into<SharedString>,
-        value: impl Into<SharedString>,
-    ) -> impl IntoElement {
+    /// A fact: a rule, then label left and detail right. The rule is the row's, as on
+    /// ruled paper, not a line of dots between the two.
+    fn fact(&self, label: impl Into<SharedString>, detail: impl Into<SharedString>) -> impl IntoElement {
         let t = self.theme;
         div()
             .flex()
-            .items_end()
-            .gap_2()
-            .py(px(3.0))
-            .child(div().flex_none().text_color(rgb(t.text)).child(label.into()))
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().h(px(1.0)).bg(rgb(t.rule())))
             .child(
                 div()
-                    .flex_1()
-                    .h(px(10.0))
-                    .border_b_1()
-                    .border_dashed()
-                    .border_color(rgb(t.border)),
+                    .flex()
+                    .justify_between()
+                    .gap_3()
+                    .py(px(2.0))
+                    .text_size(px(12.0))
+                    .child(div().opacity(0.55).child(label.into()))
+                    .child(div().opacity(0.9).child(detail.into())),
             )
-            .child(div().flex_none().text_color(rgb(t.muted)).child(value.into()))
     }
 
-    /// The same row, but the value cycles through a list when clicked - the plugin's
-    /// "click to cycle" idiom, which saves writing a text field for four choices.
-    fn cycle_row(
+    /// A fact whose value has a fixed set: one click commits the next, nothing to type.
+    fn choice(
         &self,
         id: &'static str,
         label: &'static str,
         value: String,
         cx: &mut Context<Self>,
-        on_click: impl Fn(&mut Panel, &mut Context<Panel>) + 'static,
+        on_click: impl Fn(&mut Sheet, &mut Context<Sheet>) + 'static,
     ) -> impl IntoElement {
         let t = self.theme;
         div()
-            .id(id)
             .flex()
-            .items_end()
-            .gap_2()
-            .py(px(3.0))
-            .hover(|s| s.bg(rgb(t.panel)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                on_click(this, cx);
-                cx.notify();
-            }))
-            .child(div().flex_none().text_color(rgb(t.text)).child(label))
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().h(px(1.0)).bg(rgb(t.rule())))
             .child(
                 div()
-                    .flex_1()
-                    .h(px(10.0))
-                    .border_b_1()
-                    .border_dashed()
-                    .border_color(rgb(t.border)),
-            )
-            .child(div().flex_none().text_color(rgb(t.accent)).child(value))
-    }
-
-    // --- tabs --------------------------------------------------------------
-
-    fn server_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let login_on = settings::start_on_login();
-        let mut col = div().flex().flex_col();
-
-        if !server::installed() {
-            col = col.child(
-                div()
-                    .text_color(rgb(t.warn))
-                    .py_2()
-                    .child(format!("{} rustingstrata.exe not found", icon::WARNING)),
-            );
-        }
-        col.child(self.row("Engine", "RustingStrata"))
-            .child(self.row("host:port", format!("127.0.0.1:{}", self.settings.port)))
-            .child(self.row("Preset dir", self.settings.preset_dir.display().to_string()))
-            .child(self.cycle_row(
-                "login",
-                "Start on login",
-                if login_on { "on".into() } else { "off".into() },
-                cx,
-                move |_, _| {
-                    settings::set_start_on_login(!login_on).ok();
-                },
-            ))
-            .child(self.row(
-                "Last prefill",
-                if self.server.prefill > 0.0 {
-                    format!("{:.0} tok/s", self.server.prefill)
-                } else {
-                    "-".into()
-                },
-            ))
-            .when(matches!(self.server.state, State::Adopted), |d| {
-                d.child(
-                    div().pt_2().text_color(rgb(t.muted)).child(
-                        "Something already listens on this port. It was not started here, so it is left alone.",
-                    ),
-                )
-            })
-    }
-
-    fn model_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let mut list = div().flex().flex_col().gap(px(2.0));
-        for (i, m) in self.models.iter().enumerate() {
-            let current = *m == self.model;
-            let name = m.clone();
-            let file = preset::model_file(m)
-                .map(|(p, s)| format!("{}  {}", preset::file_name(&p), preset::human_size(s)))
-                .unwrap_or_else(|| "file missing".into());
-            list = list.child(
-                div()
-                    .id(("model", i))
+                    .id(id)
                     .flex()
-                    .flex_col()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .when(current, |d| d.bg(rgb(t.panel)))
-                    .hover(|s| s.bg(rgb(t.panel)))
+                    .justify_between()
+                    .gap_3()
+                    .py(px(2.0))
+                    .px(px(4.0))
+                    .rounded(px(6.0))
+                    .text_size(px(12.0))
+                    .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model = name.clone();
-                        if this.server.running() {
-                            this.server.stop();
-                            let p = preset::path(&this.model);
-                            this.server.serve(&p, this.settings.port);
-                        }
+                        on_click(this, cx);
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .text_color(if current { rgb(t.accent) } else { rgb(t.text) })
-                            .child(if current { icon::CHECK } else { " " })
-                            .child(m.clone()),
-                    )
-                    .child(div().text_color(rgb(t.muted)).text_size(px(11.0)).child(file)),
-            );
-        }
-        div().flex().flex_col().gap_2().child(list)
-    }
-
-    fn tuning_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let model = self.model.clone();
-        let ctx: u32 = preset::get(&model, "ctx")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4096);
-        let kv = preset::get(&model, "kv").unwrap_or_else(|| "f16".into());
-
-        let m1 = model.clone();
-        let m2 = model.clone();
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .child(self.cycle_row("ctx", "Context", ctx.to_string(), cx, move |this, _| {
-                let i = CTX_CHOICES.iter().position(|c| *c == ctx).unwrap_or(0);
-                let next = CTX_CHOICES[(i + 1) % CTX_CHOICES.len()];
-                preset::set(&m1, "ctx", &next.to_string());
-                this.restart_if_running();
-            }))
-            .child(self.cycle_row("kv", "KV cache", kv.clone(), cx, move |this, _| {
-                let i = KV_CHOICES.iter().position(|k| *k == kv).unwrap_or(0);
-                let next = KV_CHOICES[(i + 1) % KV_CHOICES.len()];
-                preset::set(&m2, "kv", &format!("\"{next}\""));
-                this.restart_if_running();
-            }));
-
-        // Everything else in the preset, shown as it is. Edit preset opens the file.
-        for (k, v) in preset::entries(&model) {
-            if k == "ctx" || k == "kv" || k == "model" {
-                continue;
-            }
-            col = col.child(self.row(k, v));
-        }
-        col
-    }
-
-    fn restart_if_running(&mut self) {
-        if self.server.running() {
-            self.server.stop();
-            let p = preset::path(&self.model);
-            self.server.serve(&p, self.settings.port);
-        }
-    }
-
-    fn log_pane(&self) -> impl IntoElement {
-        let t = self.theme;
-        div()
-            .flex()
-            .flex_col()
-            .max_h(px(180.0))
-            .overflow_hidden()
-            .p_2()
-            .bg(rgb(t.panel))
-            .rounded_sm()
-            .text_size(px(11.0))
-            .text_color(rgb(t.muted))
-            .children(
-                self.server
-                    .log
-                    .iter()
-                    .rev()
-                    .take(12)
-                    .rev()
-                    .map(|l| div().child(l.clone())),
+                    .child(div().opacity(0.85).child(label))
+                    .child(div().text_color(rgb(t.accent)).child(value)),
             )
+    }
+
+    /// A key cut from the same paper: solid face, hard offset shadow, and it goes down
+    /// into its shadow when pressed.
+    fn key(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        primary: bool,
+        able: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Sheet, &mut Context<Sheet>) + 'static,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let drop = px(2.0);
+        let face = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(3.0))
+            .border_1()
+            .text_size(px(12.0))
+            .when(primary, |d| {
+                d.bg(rgb(t.accent)).border_color(rgb(t.accent)).text_color(rgb(t.bg))
+            })
+            .when(!primary, |d| {
+                d.bg(rgb(t.key_face(false)))
+                    .border_color(rgb(t.key_edge()))
+                    .text_color(rgb(t.text))
+            })
+            .child(label.into());
+
+        div()
+            .id(id)
+            .relative()
+            .opacity(if able { 1.0 } else { 0.4 })
+            // the shadow is a hard offset block, not a blur
+            .when(able, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(drop)
+                        .top(drop)
+                        .right(-drop)
+                        .bottom(-drop)
+                        .rounded(px(3.0))
+                        .bg(rgb(theme::tint(t.bg, 0x000000, 0.45))),
+                )
+            })
+            .child(div().relative().child(face))
+            .when(able, |d| {
+                d.on_click(cx.listener(move |this, _, _, cx| {
+                    on_click(this, cx);
+                    cx.notify();
+                }))
+            })
     }
 }
 
-impl Render for Panel {
+impl Render for Sheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let running = self.server.running();
-        let can_start = !running && server::installed() && !self.model.is_empty();
+        let (state, rate, prefill, running, model, port) = {
+            let s = self.state.borrow();
+            (
+                s.server.state.clone(),
+                s.server.rate,
+                s.server.prefill,
+                s.server.running(),
+                s.model.clone(),
+                s.settings.port,
+            )
+        };
+        let tone = Sheet::tone(&t, &state);
+        let ctx: u32 = preset::get(&model, "ctx").and_then(|v| v.parse().ok()).unwrap_or(4096);
+        let kv = preset::get(&model, "kv").unwrap_or_else(|| "f16".into());
+        let file = preset::model_file(&model)
+            .map(|(p, s)| format!("{} · {}", preset::tail(&preset::file_name(&p), 28), preset::human_size(s)))
+            .unwrap_or_else(|| "file missing".into());
+        let (m1, m2, kv_now) = (model.clone(), model.clone(), kv.clone());
 
+        // the sheet: shadow block, then the body, with the engine on a tab above it
         div()
-            .flex()
-            .flex_col()
             .size_full()
             .bg(rgb(t.bg))
             .font_family(FONT)
             .text_size(px(13.0))
             .text_color(rgb(t.text))
-            .p_4()
-            .gap_3()
+            .p(px(12.0))
+            .pt(px(20.0))
             .child(
                 div()
-                    .flex()
-                    .justify_between()
-                    .items_start()
+                    .relative()
+                    .size_full()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .size(px(8.0))
-                                            .rounded_full()
-                                            .bg(rgb(self.status_color())),
-                                    )
-                                    .child(format!("{} · {}", self.status_text(), self.model)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(t.muted))
-                                    .child(format!("127.0.0.1:{}", self.settings.port)),
-                            ),
+                            .absolute()
+                            .left(px(3.0))
+                            .top(px(3.0))
+                            .right(px(-3.0))
+                            .bottom(px(-3.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(theme::tint(t.bg, 0x000000, 0.45))),
+                    )
+                    // the index tab, sitting above the sheet
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(12.0))
+                            .top(px(-14.0))
+                            .px(px(8.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(tone))
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(t.bg))
+                            .child("RustingStrata"),
                     )
                     .child(
                         div()
+                            .relative()
+                            .size_full()
+                            .rounded(px(3.0))
+                            .bg(rgb(t.paper()))
+                            .border_1()
+                            .border_color(rgb(t.edge()))
+                            .p(px(8.0))
                             .flex()
-                            .gap_1()
-                            .child(self.text_button(
-                                "startstop",
-                                if running { "Stop" } else { "Start" },
-                                running || can_start,
-                                cx,
-                                |this, _| {
-                                    if this.server.running() {
-                                        this.server.stop();
-                                    } else {
-                                        let p = preset::path(&this.model);
-                                        this.server.serve(&p, this.settings.port);
-                                    }
-                                },
+                            .flex_col()
+                            .gap(px(3.0))
+                            // title line: the model, and what it is doing
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .opacity(if running { 1.0 } else { 0.6 })
+                                            .child(model.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(if running { rgb(tone) } else { rgb(t.text) })
+                                            .opacity(if running { 0.95 } else { 0.5 })
+                                            .child(Sheet::status_text(&state, rate)),
+                                    ),
+                            )
+                            .when(!server::installed(), |d| {
+                                d.child(
+                                    div()
+                                        .text_color(rgb(t.warn))
+                                        .text_size(px(12.0))
+                                        .child(format!("{} rustingstrata.exe not found", icon::WARNING)),
+                                )
+                            })
+                            .child(self.fact("endpoint", format!("127.0.0.1:{port}")))
+                            .child(self.fact("file", file))
+                            .child(self.choice("ctx", "context", ctx.to_string(), cx, move |this, _| {
+                                let i = CTX_CHOICES.iter().position(|c| *c == ctx).unwrap_or(0);
+                                preset::set(&m1, "ctx", &CTX_CHOICES[(i + 1) % CTX_CHOICES.len()].to_string());
+                                this.state.borrow_mut().restart_if_running();
+                            }))
+                            .child(self.choice("kv", "kv cache", kv, cx, move |this, _| {
+                                let i = KV_CHOICES.iter().position(|k| *k == kv_now).unwrap_or(0);
+                                preset::set(&m2, "kv", &format!("\"{}\"", KV_CHOICES[(i + 1) % KV_CHOICES.len()]));
+                                this.state.borrow_mut().restart_if_running();
+                            }))
+                            .child(self.fact(
+                                "prefill",
+                                if prefill > 0.0 { format!("{prefill:.0} tok/s") } else { "-".into() },
                             ))
-                            .child(self.text_button(
-                                "calibrate",
-                                format!("{} Calibrate", icon::REFRESH),
-                                !running && server::installed(),
-                                cx,
-                                |this, _| {
-                                    let p = preset::path(&this.model);
-                                    this.server.calibrate(&p);
-                                },
-                            )),
+                            // another model, when there is one to pick
+                            .when(self.models.len() > 1, |d| {
+                                let mut tabs = div().flex().flex_wrap().gap(px(4.0)).pt(px(6.0));
+                                for (i, m) in self.models.clone().into_iter().enumerate() {
+                                    let current = m == model;
+                                    let name = m.clone();
+                                    tabs = tabs.child(
+                                        div()
+                                            .id(("m", i))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(3.0))
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .when(current, |d| d.bg(rgb(t.accent)).text_color(rgb(t.bg)))
+                                            .when(!current, |d| {
+                                                d.bg(rgb(t.key_face(false))).opacity(0.75)
+                                            })
+                                            .child(m)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut s = this.state.borrow_mut();
+                                                s.model = name.clone();
+                                                s.restart_if_running();
+                                                drop(s);
+                                                cx.notify();
+                                            })),
+                                    );
+                                }
+                                d.child(tabs)
+                            })
+                            .child(div().flex_1())
+                            // the keys
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .pt(px(4.0))
+                                    .child(self.key(
+                                        "startstop",
+                                        if running { "Stop" } else { "Start" },
+                                        !running,
+                                        running || (server::installed() && !model.is_empty()),
+                                        cx,
+                                        |this, _| {
+                                            let mut s = this.state.borrow_mut();
+                                            if s.server.running() {
+                                                s.server.stop();
+                                            } else {
+                                                s.start();
+                                            }
+                                        },
+                                    ))
+                                    .child(self.key(
+                                        "calibrate",
+                                        format!("{} Calibrate", icon::REFRESH),
+                                        false,
+                                        !running && server::installed(),
+                                        cx,
+                                        |this, _| {
+                                            let mut s = this.state.borrow_mut();
+                                            let p = s.preset();
+                                            s.server.calibrate(&p);
+                                        },
+                                    ))
+                                    .child(self.key("chat", "Chat", false, running, cx, move |this, _| {
+                                        let port = this.state.borrow().settings.port;
+                                        open_url(&format!("http://127.0.0.1:{port}/"));
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .pt(px(6.0))
+                                    .text_size(px(11.0))
+                                    .opacity(0.55)
+                                    .child(
+                                        div()
+                                            .id("preset")
+                                            .child("Edit preset")
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                let p = this.state.borrow().preset();
+                                                std::process::Command::new("notepad.exe").arg(p).spawn().ok();
+                                            })),
+                                    )
+                                    .child(div().id("settings").child("Settings").on_click(
+                                        cx.listener(|this, _, _, _| {
+                                            this.state.borrow().settings.save();
+                                            std::process::Command::new("notepad.exe")
+                                                .arg(settings::config_path())
+                                                .spawn()
+                                                .ok();
+                                        }),
+                                    )),
+                            ),
                     ),
             )
-            .child(div().h(px(1.0)).bg(rgb(t.border)))
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .children([Tab::Server, Tab::Model, Tab::Tuning].map(|tab| {
-                        let (label, id): (&'static str, &'static str) = match tab {
-                            Tab::Server => ("Server", "tab-server"),
-                            Tab::Model => ("Model", "tab-model"),
-                            Tab::Tuning => ("Tuning", "tab-tuning"),
-                        };
-                        let active = self.tab == tab;
-                        div()
-                            .id(id)
-                            .px_2()
-                            .pb_1()
-                            .border_b_2()
-                            .border_color(if active { rgb(t.accent) } else { rgb(t.bg) })
-                            .text_color(if active { rgb(t.accent) } else { rgb(t.muted) })
-                            .hover(|s| s.text_color(rgb(t.text)))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.tab = tab;
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(match self.tab {
-                        Tab::Server => self.server_tab(cx).into_any_element(),
-                        Tab::Model => self.model_tab(cx).into_any_element(),
-                        Tab::Tuning => self.tuning_tab(cx).into_any_element(),
-                    }),
-            )
-            .when(self.show_log, |d| d.child(self.log_pane()))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .text_color(rgb(t.muted))
-                    .child(self.text_button(
-                        "log",
-                        if self.show_log { "Hide log" } else { "Show log" },
-                        true,
-                        cx,
-                        |this, _| this.show_log = !this.show_log,
-                    ))
-                    .child(self.text_button(
-                        "settings",
-                        format!("Settings {}", icon::CHEVRON),
-                        true,
-                        cx,
-                        |this, _| {
-                            this.settings.save(); // make sure the file exists before opening it
-                            std::process::Command::new("notepad.exe")
-                                .arg(settings::config_path())
-                                .spawn()
-                                .ok();
-                        },
-                    )),
-            )
+    }
+}
+
+fn open_url(url: &str) {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .ok();
+}
+
+/// Above the notification area, where a tray tool's flyout belongs.
+fn flyout_bounds(cx: &mut App) -> Bounds<gpui::Pixels> {
+    let (w, h) = (px(FLYOUT.0), px(FLYOUT.1));
+    let screen = cx
+        .primary_display()
+        .map(|d| d.bounds().size)
+        .unwrap_or_else(|| size(px(1920.0), px(1080.0)));
+    Bounds {
+        origin: point(screen.width - w - px(12.0), screen.height - h - px(56.0)),
+        size: size(w, h),
+    }
+}
+
+fn open_flyout(cx: &mut App, state: Rc<RefCell<AppState>>) {
+    if let Some(existing) = state.borrow().window {
+        existing.update(cx, |_, window, _| window.activate_window()).ok();
+        return;
+    }
+    let bounds = flyout_bounds(cx);
+    let st = state.clone();
+    if let Ok(handle) = cx.open_window(
+        WindowOptions {
+            focus: true,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            is_resizable: false,
+            is_minimizable: false,
+            app_id: Some("io.github.syjohnm.local-ai-server".into()),
+            ..Default::default()
+        },
+        move |_, cx| cx.new(|_| Sheet::new(st)),
+    ) {
+        let mut s = state.borrow_mut();
+        s.window = Some(handle);
+        s.opened_at = Some(Instant::now());
     }
 }
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(540.0), px(580.0)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    focus: true,
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(420.0), px(380.0))),
-                    app_id: Some("io.github.syjohnm.local-ai-server".into()),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Local AI Server".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |_, cx| cx.new(|_| Panel::new()),
-            )
-            .unwrap();
+        let settings = Settings::load();
+        let models = preset::list();
+        let state = Rc::new(RefCell::new(AppState {
+            server: Server::new(settings.port),
+            window: None,
+            opened_at: None,
+            model: models.first().cloned().unwrap_or_default(),
+            settings,
+        }));
 
-        // One tick drains the server's output and repaints; 250 ms is fast enough to read
-        // a rate that changes a few times a second and cheap enough to leave running.
-        cx.spawn(async move |cx| loop {
-            Timer::after(Duration::from_millis(250)).await;
-            if window
-                .update(cx, |panel, _, cx| {
-                    panel.tick();
-                    cx.notify();
-                })
-                .is_err()
-            {
-                break;
-            }
+        // Started by hand: show the sheet. Started by the Run key at login: stay in the
+        // tray and say nothing, which is what a login item should do.
+        if !std::env::args().any(|a| a == "--background") {
+            open_flyout(cx, state.clone());
+        }
+
+        let st = state.clone();
+        cx.on_window_closed(move |_| {
+            let mut s = st.borrow_mut();
+            s.window = None;
+            s.opened_at = None;
         })
         .detach();
 
-        cx.activate(true);
+        let mut tray = tray::Tray::new();
+        let st = state.clone();
+        cx.spawn(async move |cx| loop {
+            Timer::after(Duration::from_millis(250)).await;
+
+            let (tooltip, color, running) = {
+                let mut s = st.borrow_mut();
+                s.server.tick();
+                let text = format!(
+                    "{} · {}",
+                    s.model,
+                    Sheet::status_text(&s.server.state, s.server.rate)
+                );
+                (text, tray::color_for(&s.server.state), s.server.running())
+            };
+            tray.update(&tooltip, color, running);
+
+            match tray.poll() {
+                Some(tray::Action::Open) => {
+                    let st2 = st.clone();
+                    cx.update(|cx| open_flyout(cx, st2)).ok();
+                }
+                Some(tray::Action::Start) => st.borrow_mut().start(),
+                Some(tray::Action::Stop) => st.borrow_mut().server.stop(),
+                Some(tray::Action::Quit) => {
+                    st.borrow_mut().server.stop();
+                    cx.update(|cx| cx.quit()).ok();
+                    return;
+                }
+                None => {}
+            }
+
+            let (window, opened_at) = {
+                let s = st.borrow();
+                (s.window, s.opened_at)
+            };
+            if let Some(w) = window {
+                // A flyout goes away when you look elsewhere, like the tray flyouts
+                // Windows itself puts there. The grace keeps the opening click from
+                // closing it before it has been drawn.
+                let settled = opened_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
+                let keep = w
+                    .update(cx, |_, window, cx| {
+                        cx.notify();
+                        window.is_window_active()
+                    })
+                    .unwrap_or(false);
+                if !keep && settled {
+                    w.update(cx, |_, window, _| window.remove_window()).ok();
+                    let mut s = st.borrow_mut();
+                    s.window = None;
+                    s.opened_at = None;
+                }
+            }
+        })
+        .detach();
     });
 }
