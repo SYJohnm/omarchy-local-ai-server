@@ -9,6 +9,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use crate::engine::{self, Build, Kind};
 use std::thread;
 use std::time::Duration;
 
@@ -47,6 +48,8 @@ pub struct Server {
     /// Experts the load fitted in VRAM, out of all of them: what share of the model the
     /// card actually carries.
     pub experts: Option<(u32, u32)>,
+    /// Whose output we are reading, which decides how it is read.
+    pub kind: Kind,
 }
 
 pub fn exe() -> PathBuf {
@@ -80,6 +83,7 @@ impl Server {
             log: Vec::new(),
             history: Vec::new(),
             experts: None,
+            kind: Kind::Strata,
         }
     }
 
@@ -98,40 +102,41 @@ impl Server {
             .map(|(resident, all)| resident as f32 / all as f32)
     }
 
-    pub fn serve(&mut self, preset: &PathBuf, port: u16) {
+    pub fn serve(&mut self, build: &Build, model: &str, port: u16, settings: &crate::settings::Settings) {
         if self.child.is_some() {
             return;
         }
-        let args = vec![
-            "serve".to_string(),
-            "--preset".to_string(),
-            preset.display().to_string(),
-            "--addr".to_string(),
-            format!("127.0.0.1:{port}"),
-        ];
-        self.start(args, State::Loading);
+        let args = engine::args(build, model, port, settings);
+        let env = engine::env(build, port);
+        self.start(build, args, env, State::Loading);
     }
 
-    pub fn calibrate(&mut self, preset: &PathBuf) {
-        if self.child.is_some() {
+    /// Only RustingStrata measures itself; the others have nothing to calibrate.
+    pub fn calibrate(&mut self, build: &Build, model: &str) {
+        if self.child.is_some() || build.kind != Kind::Strata {
             return;
         }
         let args = vec![
             "calibrate".to_string(),
             "--preset".to_string(),
-            preset.display().to_string(),
+            crate::preset::path(model).display().to_string(),
         ];
-        self.start(args, State::Calibrating);
+        self.start(build, args, Vec::new(), State::Calibrating);
     }
 
-    fn start(&mut self, args: Vec<String>, state: State) {
+    fn start(&mut self, build: &Build, args: Vec<String>, env: Vec<(String, String)>, state: State) {
         self.log.clear();
         self.history.clear();
         self.experts = None;
         self.rate = 0.0;
         self.prefill = 0.0;
-        match Command::new(exe())
-            .args(&args)
+        self.kind = build.kind;
+        let mut cmd = Command::new(&build.path);
+        cmd.args(&args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        match cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
@@ -146,17 +151,19 @@ impl Server {
                 .into_iter()
                 .flatten()
                 .collect();
+                let kind = build.kind;
                 for stream in streams {
                     let tx = self.tx.clone();
                     thread::spawn(move || {
                         for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                            if let Some(r) = parse_decode(&line) {
+                            let (pp, tg) = engine::rates(kind, &line);
+                            if let Some(r) = tg {
                                 tx.send(Event::Rate(r)).ok();
                             }
-                            if let Some(p) = parse_prefill(&line) {
+                            if let Some(p) = pp {
                                 tx.send(Event::Prefill(p)).ok();
                             }
-                            if let Some(s) = parse_state(&line) {
+                            if let Some(s) = parse_state(kind, &line) {
                                 tx.send(Event::State(s)).ok();
                             }
                             if tx.send(Event::Line(line)).is_err() {
@@ -268,10 +275,10 @@ pub fn parse_experts(line: &str) -> Option<(u32, u32)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
-pub fn parse_state(line: &str) -> Option<State> {
-    if line.contains("] loaded ") {
+pub fn parse_state(kind: Kind, line: &str) -> Option<State> {
+    if engine::is_ready(kind, line) {
         Some(State::Ready)
-    } else if line.contains("] loading ") {
+    } else if line.contains("] loading ") || line.contains("loading model") {
         Some(State::Loading)
     } else if line.contains("rror:") {
         Some(State::Failed(line.rsplit("rror:").next()?.trim().to_string()))
@@ -303,9 +310,15 @@ mod tests {
 
     #[test]
     fn reads_state_from_the_real_log_lines() {
-        assert_eq!(parse_state("[12:02:20] loaded Qwen3.6-35B"), Some(State::Ready));
-        assert_eq!(parse_state("[11:59:26] loading D:/models/x.gguf"), Some(State::Loading));
-        assert!(matches!(parse_state("E CUDA error: out of memory"), Some(State::Failed(_))));
-        assert_eq!(parse_state("[12:02:19] expert traffic: 11.4 MB"), None);
+        assert_eq!(parse_state(Kind::Strata, "[12:02:20] loaded Qwen3.6-35B"), Some(State::Ready));
+        assert_eq!(parse_state(Kind::Strata, "[11:59:26] loading D:/models/x.gguf"), Some(State::Loading));
+        assert!(matches!(parse_state(Kind::Strata, "E CUDA error: out of memory"), Some(State::Failed(_))));
+        assert_eq!(parse_state(Kind::Strata, "[12:02:19] expert traffic: 11.4 MB"), None);
+        // each engine says it is up in its own words
+        assert_eq!(
+            parse_state(Kind::LlamaCpp, "srv server_on_li: listening on http://127.0.0.1:9931"),
+            Some(State::Ready)
+        );
+        assert_eq!(parse_state(Kind::LlamaCpp, "[12:02:20] loaded x"), None);
     }
 }

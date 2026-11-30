@@ -11,6 +11,12 @@ const RUN_VALUE: &str = "LocalAIServer";
 
 pub struct Settings {
     pub preset_dir: PathBuf,
+    /// Where llama.cpp checkouts live, one folder a build.
+    pub llama_dir: PathBuf,
+    /// Binaries the user named by hand; nothing is scanned for outside the folders above.
+    pub forks: Vec<PathBuf>,
+    pub engine: String,
+    pub build: Option<PathBuf>,
     pub port: u16,
     pub accent: Option<u32>,
     /// None follows Windows, Some(true) forces dark.
@@ -21,6 +27,10 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             preset_dir: dirs_models(),
+            llama_dir: home().join("someProjects").join("llamacpp"),
+            forks: Vec::new(),
+            engine: "strata".into(),
+            build: None,
             port: 8080,
             accent: None,
             dark: None,
@@ -28,11 +38,13 @@ impl Default for Settings {
     }
 }
 
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()))
+}
+
 fn dirs_models() -> PathBuf {
     // Where the presets live by default: next to the user's models.ini.
-    std::env::var("USERPROFILE")
-        .map(|h| PathBuf::from(h).join("models"))
-        .unwrap_or_else(|_| PathBuf::from("."))
+    home().join("models")
 }
 
 pub fn config_path() -> PathBuf {
@@ -51,6 +63,12 @@ impl Settings {
             let (k, v) = (k.trim(), v.trim());
             match k {
                 "preset_dir" => s.preset_dir = PathBuf::from(v),
+                "llama_dir" => s.llama_dir = PathBuf::from(v),
+                "forks" => {
+                    s.forks = v.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
+                }
+                "engine" => s.engine = v.to_string(),
+                "build" => s.build = (!v.is_empty() && v != "auto").then(|| PathBuf::from(v)),
                 "port" => s.port = v.parse().unwrap_or(s.port),
                 "accent" => s.accent = u32::from_str_radix(v.trim_start_matches('#'), 16).ok(),
                 "theme" => {
@@ -123,6 +141,7 @@ mod tests {
             port: 9000,
             accent: Some(0x0078d4),
             dark: Some(false),
+            ..Settings::default()
         };
         let text = format!(
             "preset_dir = {}\nport = {}\naccent = #{:06x}\ntheme = light\n",

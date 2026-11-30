@@ -1,13 +1,14 @@
 //! Local AI Server, Windows. A tool in the tray, not an application you go and open: the
-//! icon carries the state and the rate, and a left click drops a small sheet above the
-//! notification area with the few things worth changing without a terminal. Anything
-//! past that is the preset file, which is also what the command line reads.
+//! icon carries the state and the rate, and a left click drops a sheet above the
+//! notification area. The sheet reads first and edits second - Server is the summary,
+//! Model the list, Tuning the knobs - as the Omarchy panel does.
 //!
-//! The sheet is drawn the way the Omarchy panel draws: paper with a hard offset shadow,
-//! an index tab naming the engine, ruled rows, and keys that sink into their shadow.
-//! The colours are the system's - there the shell theme, here the Windows accent.
+//! It is drawn the way Panel.qml draws: paper with a hard offset shadow, an index tab
+//! naming the engine, rows ruled underneath, keys that sink into their shadow. The
+//! colours are the system's: there the shell theme, here the Windows accent.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod engine;
 mod preset;
 mod server;
 mod settings;
@@ -19,25 +20,34 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use engine::{Build, Kind};
 use gpui::{
-    div, point, prelude::*, px, rgb, size, App, Application, Bounds, Context, SharedString, Timer,
-    Window, WindowBounds, WindowHandle, WindowOptions,
+    div, point, prelude::*, px, rgb, size, App, Application, Bounds, Context, FontWeight,
+    SharedString, Timer, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use server::{Server, State};
 use settings::Settings;
 use theme::Theme;
 
 const FONT: &str = "JetBrainsMono NF";
-const FLYOUT: (f32, f32) = (360.0, 330.0);
+const FLYOUT: (f32, f32) = (380.0, 430.0);
 
 /// The plugin's icon set, same nf-fa-* codepoints as Panel.qml.
 mod icon {
+    pub const CHECK: &str = "\u{f00c}";
     pub const REFRESH: &str = "\u{f021}";
     pub const WARNING: &str = "\u{f071}";
 }
 
 const CTX_CHOICES: [u32; 4] = [8192, 32768, 65536, 100000];
 const KV_CHOICES: [&str; 4] = ["f16", "q8", "q4", "q2"];
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Server,
+    Model,
+    Tuning,
+}
 
 pub struct AppState {
     pub server: Server,
@@ -46,16 +56,53 @@ pub struct AppState {
     pub opened_at: Option<Instant>,
     pub settings: Settings,
     pub model: String,
+    pub kind: Kind,
+    pub builds: Vec<Build>,
+    pub build: Option<Build>,
+    pub models: Vec<String>,
 }
 
 impl AppState {
-    fn preset(&self) -> std::path::PathBuf {
-        preset::path(&self.model)
+    fn builds_here(&self) -> Vec<Build> {
+        self.builds.iter().filter(|b| b.kind == self.kind).cloned().collect()
     }
+
+    fn kinds_here(&self) -> Vec<Kind> {
+        Kind::ALL
+            .into_iter()
+            .filter(|k| self.builds.iter().any(|b| b.kind == *k))
+            .collect()
+    }
+
+    fn use_kind(&mut self, kind: Kind) {
+        self.server.stop();
+        self.kind = kind;
+        self.build = self.builds_here().first().cloned();
+        self.models = engine::models(kind, &self.settings);
+        self.model = self.models.first().cloned().unwrap_or_default();
+        self.settings.engine = kind.key().to_string();
+        self.settings.build = self.build.as_ref().map(|b| b.path.clone());
+        self.settings.save();
+    }
+
+    fn use_build(&mut self, build: Build) {
+        let running = self.server.running();
+        self.server.stop();
+        self.build = Some(build.clone());
+        self.settings.build = Some(build.path);
+        self.settings.save();
+        if running {
+            self.start();
+        }
+    }
+
     fn start(&mut self) {
-        let (p, port) = (self.preset(), self.settings.port);
-        self.server.serve(&p, port);
+        let Some(build) = self.build.clone() else { return };
+        let (model, port) = (self.model.clone(), self.settings.port);
+        let settings = &self.settings;
+        self.server.serve(&build, &model, port, settings);
     }
+
     fn restart_if_running(&mut self) {
         if self.server.running() {
             self.server.stop();
@@ -67,7 +114,7 @@ impl AppState {
 pub struct Sheet {
     state: Rc<RefCell<AppState>>,
     theme: Theme,
-    models: Vec<String>,
+    tab: Tab,
 }
 
 impl Sheet {
@@ -79,14 +126,13 @@ impl Sheet {
         Sheet {
             state,
             theme: Theme::system(accent, dark),
-            models: preset::list(),
+            tab: Tab::Server,
         }
     }
 
     fn tone(theme: &Theme, state: &State) -> u32 {
         match state {
-            State::Ready => theme.accent,
-            State::Loading => theme.accent,
+            State::Ready | State::Loading => theme.accent,
             State::Calibrating | State::Adopted => theme.warn,
             State::Failed(_) => 0xd2_4646,
             State::Stopped => theme.quiet(),
@@ -105,8 +151,10 @@ impl Sheet {
         }
     }
 
-    /// A fact: a rule, then label left and detail right. The rule is the row's, as on
-    /// ruled paper, not a line of dots between the two.
+    // --- pieces of the sheet ----------------------------------------------
+
+    /// A fact: a rule, then label left and detail right. The rule belongs to the row, as
+    /// on ruled paper, rather than a line of dots between the two.
     fn fact(&self, label: impl Into<SharedString>, detail: impl Into<SharedString>) -> impl IntoElement {
         let t = self.theme;
         div()
@@ -121,7 +169,7 @@ impl Sheet {
                     .gap_3()
                     .py(px(2.0))
                     .text_size(px(12.0))
-                    .child(div().opacity(0.55).child(label.into()))
+                    .child(div().opacity(0.55).flex_none().child(label.into()))
                     .child(div().opacity(0.9).child(detail.into())),
             )
     }
@@ -130,8 +178,8 @@ impl Sheet {
     fn choice(
         &self,
         id: &'static str,
-        label: &'static str,
-        value: String,
+        label: impl Into<SharedString>,
+        value: impl Into<SharedString>,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Sheet, &mut Context<Sheet>) + 'static,
     ) -> impl IntoElement {
@@ -156,13 +204,39 @@ impl Sheet {
                         on_click(this, cx);
                         cx.notify();
                     }))
-                    .child(div().opacity(0.85).child(label))
-                    .child(div().text_color(rgb(t.accent)).child(value)),
+                    .child(div().opacity(0.85).flex_none().child(label.into()))
+                    .child(div().text_color(rgb(t.accent)).child(value.into())),
             )
     }
 
+    /// A small index tab to pick one thing among a few, as on a file box.
+    fn index_tab(
+        &self,
+        id: (&'static str, usize),
+        label: impl Into<SharedString>,
+        current: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Sheet, &mut Context<Sheet>) + 'static,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .id(id)
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(3.0))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .when(current, |d| d.bg(rgb(t.accent)).text_color(rgb(t.bg)))
+            .when(!current, |d| d.bg(rgb(t.key_face(false))).opacity(0.75))
+            .child(label.into())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                on_click(this, cx);
+                cx.notify();
+            }))
+    }
+
     /// Four bars lit from the bottom up as the card takes more of the model, then one
-    /// small bar a measure. Same shapes as ServerGauges in the QML.
+    /// small bar a measure. The shapes of ServerGauges in the QML.
     fn gauges(&self) -> impl IntoElement {
         let t = self.theme;
         let (share, st, rate, peak) = {
@@ -191,14 +265,7 @@ impl Sheet {
                 .flex()
                 .items_center()
                 .gap(px(4.0))
-                .child(
-                    div()
-                        .w(px(34.0))
-                        .text_size(px(9.0))
-                        .opacity(0.55)
-                        .text_right()
-                        .child(label),
-                )
+                .child(div().w(px(34.0)).text_size(px(9.0)).opacity(0.55).text_right().child(label))
                 .child(
                     div()
                         .w(px(70.0))
@@ -220,17 +287,12 @@ impl Sheet {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .py(px(3.0))
+            .py(px(4.0))
             .child(stack)
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .opacity(0.7)
-                    .child(match share {
-                        Some(s) => format!("GPU {}%", (s * 100.0).round()),
-                        None => "GPU ?".to_string(),
-                    }),
-            )
+            .child(div().text_size(px(11.0)).opacity(0.7).child(match share {
+                Some(s) => format!("GPU {}%", (s * 100.0).round()),
+                None => "GPU ?".to_string(),
+            }))
             .child(div().flex_1())
             .child(
                 div()
@@ -259,30 +321,10 @@ impl Sheet {
     ) -> impl IntoElement {
         let t = self.theme;
         let drop = px(2.0);
-        let face = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(3.0))
-            .border_1()
-            .text_size(px(12.0))
-            .when(primary, |d| {
-                d.bg(rgb(t.accent)).border_color(rgb(t.accent)).text_color(rgb(t.bg))
-            })
-            .when(!primary, |d| {
-                d.bg(rgb(t.key_face(false)))
-                    .border_color(rgb(t.key_edge()))
-                    .text_color(rgb(t.text))
-            })
-            .child(label.into());
-
         div()
             .id(id)
             .relative()
             .opacity(if able { 1.0 } else { 0.4 })
-            // the shadow is a hard offset block, not a blur
             .when(able, |d| {
                 d.child(
                     div()
@@ -295,7 +337,27 @@ impl Sheet {
                         .bg(rgb(theme::tint(t.bg, 0x000000, 0.45))),
                 )
             })
-            .child(div().relative().child(face))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .text_size(px(12.0))
+                    .when(primary, |d| {
+                        d.bg(rgb(t.accent)).border_color(rgb(t.accent)).text_color(rgb(t.bg))
+                    })
+                    .when(!primary, |d| {
+                        d.bg(rgb(t.key_face(false)))
+                            .border_color(rgb(t.key_edge()))
+                            .text_color(rgb(t.text))
+                    })
+                    .child(label.into()),
+            )
             .when(able, |d| {
                 d.on_click(cx.listener(move |this, _, _, cx| {
                     on_click(this, cx);
@@ -303,31 +365,208 @@ impl Sheet {
                 }))
             })
     }
+
+    // --- the three pages ---------------------------------------------------
+
+    /// What is running, where, and on what. Read first, tweak later.
+    fn server_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let (kind, build, running, port, prefill, adopted, builds) = {
+            let s = self.state.borrow();
+            (
+                s.kind,
+                s.build.clone(),
+                s.server.running(),
+                s.settings.port,
+                s.server.prefill,
+                s.server.state == State::Adopted,
+                s.builds_here().len(),
+            )
+        };
+        let build_name = build.as_ref().map(|b| b.name.clone()).unwrap_or_else(|| "none".into());
+
+        let mut col = div().flex().flex_col();
+        if build.is_none() {
+            col = col.child(
+                div()
+                    .text_color(rgb(t.warn))
+                    .text_size(px(12.0))
+                    .pb(px(4.0))
+                    .child(format!("{} no {} binary found", icon::WARNING, kind.label())),
+            );
+        }
+        col.child(self.fact("engine", kind.label()))
+            .child(if builds > 1 {
+                self.choice("build", "build", build_name, cx, move |this, _| {
+                    let mut s = this.state.borrow_mut();
+                    let here = s.builds_here();
+                    let at = s.build.as_ref().map(|b| b.path.clone());
+                    let i = here.iter().position(|b| Some(&b.path) == at.as_ref()).unwrap_or(0);
+                    let next = here[(i + 1) % here.len()].clone();
+                    s.use_build(next);
+                })
+                .into_any_element()
+            } else {
+                self.fact("build", build_name).into_any_element()
+            })
+            .child(self.fact("endpoint", format!("127.0.0.1:{port}")))
+            .child(self.fact(
+                "prefill",
+                if prefill > 0.0 { format!("{prefill:.0} tok/s") } else { "-".into() },
+            ))
+            .children(running.then(|| self.gauges()))
+            .children(adopted.then(|| {
+                div().pt(px(4.0)).text_size(px(11.0)).opacity(0.55).child(
+                    "Something already listens on this port. It was not started here, so it is left alone.",
+                )
+            }))
+            .into_any_element()
+    }
+
+    /// Every model this engine can be asked for, and which one is loaded.
+    fn model_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = self.theme;
+        let (models, current, strata) = {
+            let s = self.state.borrow();
+            (s.models.clone(), s.model.clone(), s.kind == Kind::Strata)
+        };
+        if models.is_empty() {
+            return div()
+                .text_size(px(12.0))
+                .opacity(0.55)
+                .child("No model here. Settings says where to look.")
+                .into_any_element();
+        }
+        let mut list = div().flex().flex_col().gap(px(1.0));
+        for (i, m) in models.into_iter().enumerate() {
+            let is_current = m == current;
+            let name = m.clone();
+            let detail = strata
+                .then(|| preset::model_file(&m))
+                .flatten()
+                .map(|(p, s)| format!("{} · {}", preset::tail(&preset::file_name(&p), 30), preset::human_size(s)));
+            list = list.child(
+                div()
+                    .id(("model", i))
+                    .flex()
+                    .flex_col()
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .when(is_current, |d| d.bg(rgb(theme::tint(t.bg, t.text, 0.06))))
+                    .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut s = this.state.borrow_mut();
+                        s.model = name.clone();
+                        s.restart_if_running();
+                        drop(s);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(if is_current { rgb(t.accent) } else { rgb(t.text) })
+                            .child(if is_current { icon::CHECK } else { " " })
+                            .child(m),
+                    )
+                    .children(detail.map(|d| {
+                        div().pl(px(18.0)).text_size(px(10.0)).opacity(0.45).child(d)
+                    })),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// The knobs. For RustingStrata they are its preset, which is also what the command
+    /// line reads; for llama.cpp they are the model's section of models.ini.
+    fn tuning_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (kind, model, dir) = {
+            let s = self.state.borrow();
+            (s.kind, s.model.clone(), s.settings.preset_dir.clone())
+        };
+        match kind {
+            Kind::Strata => {
+                let ctx: u32 = preset::get(&model, "ctx").and_then(|v| v.parse().ok()).unwrap_or(4096);
+                let kv = preset::get(&model, "kv").unwrap_or_else(|| "f16".into());
+                let (m1, m2, kv_now) = (model.clone(), model.clone(), kv.clone());
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .child(self.choice("ctx", "context", ctx.to_string(), cx, move |this, _| {
+                        let i = CTX_CHOICES.iter().position(|c| *c == ctx).unwrap_or(0);
+                        preset::set(&m1, "ctx", &CTX_CHOICES[(i + 1) % CTX_CHOICES.len()].to_string());
+                        this.state.borrow_mut().restart_if_running();
+                    }))
+                    .child(self.choice("kv", "kv cache", kv, cx, move |this, _| {
+                        let i = KV_CHOICES.iter().position(|k| *k == kv_now).unwrap_or(0);
+                        preset::set(&m2, "kv", &format!("\"{}\"", KV_CHOICES[(i + 1) % KV_CHOICES.len()]));
+                        this.state.borrow_mut().restart_if_running();
+                    }));
+                for (k, v) in preset::entries(&model) {
+                    if matches!(k.as_str(), "ctx" | "kv" | "model") {
+                        continue;
+                    }
+                    col = col.child(self.fact(k, v));
+                }
+                col.into_any_element()
+            }
+            Kind::LlamaCpp => {
+                let args = engine::ini_args(&dir.join("models.ini"), &model);
+                let mut col = div().flex().flex_col();
+                let mut i = 0;
+                while i < args.len() {
+                    let key = args[i].trim_start_matches('-').to_string();
+                    let next_is_value = args.get(i + 1).is_some_and(|a| !a.starts_with("--"));
+                    let value = if next_is_value { args[i + 1].clone() } else { "on".into() };
+                    if key != "model" && key != "mmproj" {
+                        col = col.child(self.fact(key, value));
+                    }
+                    i += if next_is_value { 2 } else { 1 };
+                }
+                col.into_any_element()
+            }
+            Kind::Ollama => div()
+                .text_size(px(12.0))
+                .opacity(0.55)
+                .child("ollama keeps a model's settings in its own Modelfile; there is nothing to set here.")
+                .into_any_element(),
+        }
+    }
 }
 
 impl Render for Sheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let (state, rate, prefill, running, model, port) = {
+        let (state, rate, running, model, kind, build, strata, kinds) = {
             let s = self.state.borrow();
             (
                 s.server.state.clone(),
                 s.server.rate,
-                s.server.prefill,
                 s.server.running(),
                 s.model.clone(),
-                s.settings.port,
+                s.kind,
+                s.build.clone(),
+                s.kind == Kind::Strata,
+                s.kinds_here().len(),
             )
         };
         let tone = Sheet::tone(&t, &state);
-        let ctx: u32 = preset::get(&model, "ctx").and_then(|v| v.parse().ok()).unwrap_or(4096);
-        let kv = preset::get(&model, "kv").unwrap_or_else(|| "f16".into());
-        let file = preset::model_file(&model)
-            .map(|(p, s)| format!("{} · {}", preset::tail(&preset::file_name(&p), 28), preset::human_size(s)))
-            .unwrap_or_else(|| "file missing".into());
-        let (m1, m2, kv_now) = (model.clone(), model.clone(), kv.clone());
+        let page = match self.tab {
+            Tab::Server => self.server_page(cx),
+            Tab::Model => self.model_page(cx),
+            Tab::Tuning => self.tuning_page(cx),
+        };
+        let tabs = [(Tab::Server, "Server"), (Tab::Model, "Model"), (Tab::Tuning, "Tuning")];
+        let mut tab_row = div().flex().gap(px(4.0)).pb(px(4.0));
+        for (i, (tab, label)) in tabs.into_iter().enumerate() {
+            let current = self.tab == tab;
+            tab_row = tab_row.child(self.index_tab(("tab", i), label, current, cx, move |this, _| {
+                this.tab = tab;
+            }));
+        }
 
-        // the sheet: shadow block, then the body, with the engine on a tab above it
         div()
             .size_full()
             .bg(rgb(t.bg))
@@ -350,9 +589,10 @@ impl Render for Sheet {
                             .rounded(px(3.0))
                             .bg(rgb(theme::tint(t.bg, 0x000000, 0.45))),
                     )
-                    // the index tab, sitting above the sheet
+                    // the engine on an index tab above the sheet; a click takes the next
                     .child(
                         div()
+                            .id("engine")
                             .absolute()
                             .left(px(12.0))
                             .top(px(-14.0))
@@ -361,9 +601,20 @@ impl Render for Sheet {
                             .rounded(px(3.0))
                             .bg(rgb(tone))
                             .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .font_weight(FontWeight::BOLD)
                             .text_color(rgb(t.bg))
-                            .child("RustingStrata"),
+                            .child(kind.label())
+                            .when(kinds > 1, |d| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut s = this.state.borrow_mut();
+                                    let here = s.kinds_here();
+                                    let i = here.iter().position(|k| *k == s.kind).unwrap_or(0);
+                                    let next = here[(i + 1) % here.len()];
+                                    s.use_kind(next);
+                                    drop(s);
+                                    cx.notify();
+                                }))
+                            }),
                     )
                     .child(
                         div()
@@ -377,7 +628,6 @@ impl Render for Sheet {
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
-                            // title line: the model, and what it is doing
                             .child(
                                 div()
                                     .flex()
@@ -386,75 +636,21 @@ impl Render for Sheet {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .font_weight(FontWeight::BOLD)
                                             .opacity(if running { 1.0 } else { 0.6 })
                                             .child(model.clone()),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.0))
+                                            .flex_none()
                                             .text_color(if running { rgb(tone) } else { rgb(t.text) })
                                             .opacity(if running { 0.95 } else { 0.5 })
                                             .child(Sheet::status_text(&state, rate)),
                                     ),
                             )
-                            .when(!server::installed(), |d| {
-                                d.child(
-                                    div()
-                                        .text_color(rgb(t.warn))
-                                        .text_size(px(12.0))
-                                        .child(format!("{} rustingstrata.exe not found", icon::WARNING)),
-                                )
-                            })
-                            .child(self.fact("endpoint", format!("127.0.0.1:{port}")))
-                            .child(self.fact("file", file))
-                            .child(self.choice("ctx", "context", ctx.to_string(), cx, move |this, _| {
-                                let i = CTX_CHOICES.iter().position(|c| *c == ctx).unwrap_or(0);
-                                preset::set(&m1, "ctx", &CTX_CHOICES[(i + 1) % CTX_CHOICES.len()].to_string());
-                                this.state.borrow_mut().restart_if_running();
-                            }))
-                            .child(self.choice("kv", "kv cache", kv, cx, move |this, _| {
-                                let i = KV_CHOICES.iter().position(|k| *k == kv_now).unwrap_or(0);
-                                preset::set(&m2, "kv", &format!("\"{}\"", KV_CHOICES[(i + 1) % KV_CHOICES.len()]));
-                                this.state.borrow_mut().restart_if_running();
-                            }))
-                            .when(running, |d| d.child(self.gauges()))
-                            .child(self.fact(
-                                "prefill",
-                                if prefill > 0.0 { format!("{prefill:.0} tok/s") } else { "-".into() },
-                            ))
-                            // another model, when there is one to pick
-                            .when(self.models.len() > 1, |d| {
-                                let mut tabs = div().flex().flex_wrap().gap(px(4.0)).pt(px(6.0));
-                                for (i, m) in self.models.clone().into_iter().enumerate() {
-                                    let current = m == model;
-                                    let name = m.clone();
-                                    tabs = tabs.child(
-                                        div()
-                                            .id(("m", i))
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(3.0))
-                                            .text_size(px(11.0))
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .when(current, |d| d.bg(rgb(t.accent)).text_color(rgb(t.bg)))
-                                            .when(!current, |d| {
-                                                d.bg(rgb(t.key_face(false))).opacity(0.75)
-                                            })
-                                            .child(m)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let mut s = this.state.borrow_mut();
-                                                s.model = name.clone();
-                                                s.restart_if_running();
-                                                drop(s);
-                                                cx.notify();
-                                            })),
-                                    );
-                                }
-                                d.child(tabs)
-                            })
-                            .child(div().flex_1())
-                            // the keys
+                            .child(tab_row)
+                            .child(div().flex_1().overflow_hidden().child(page))
                             .child(
                                 div()
                                     .flex()
@@ -464,7 +660,7 @@ impl Render for Sheet {
                                         "startstop",
                                         if running { "Stop" } else { "Start" },
                                         !running,
-                                        running || (server::installed() && !model.is_empty()),
+                                        running || (build.is_some() && !model.is_empty()),
                                         cx,
                                         |this, _| {
                                             let mut s = this.state.borrow_mut();
@@ -479,15 +675,17 @@ impl Render for Sheet {
                                         "calibrate",
                                         format!("{} Calibrate", icon::REFRESH),
                                         false,
-                                        !running && server::installed(),
+                                        !running && strata && build.is_some(),
                                         cx,
                                         |this, _| {
                                             let mut s = this.state.borrow_mut();
-                                            let p = s.preset();
-                                            s.server.calibrate(&p);
+                                            let (b, m) = (s.build.clone(), s.model.clone());
+                                            if let Some(b) = b {
+                                                s.server.calibrate(&b, &m);
+                                            }
                                         },
                                     ))
-                                    .child(self.key("chat", "Chat", false, running, cx, move |this, _| {
+                                    .child(self.key("chat", "Chat", false, running, cx, |this, _| {
                                         let port = this.state.borrow().settings.port;
                                         open_url(&format!("http://127.0.0.1:{port}/"));
                                     })),
@@ -502,25 +700,61 @@ impl Render for Sheet {
                                     .child(
                                         div()
                                             .id("preset")
-                                            .child("Edit preset")
+                                            .child(if strata { "Edit preset" } else { "Edit models.ini" })
                                             .on_click(cx.listener(|this, _, _, _| {
-                                                let p = this.state.borrow().preset();
+                                                let s = this.state.borrow();
+                                                let p = if s.kind == Kind::Strata {
+                                                    preset::path(&s.model)
+                                                } else {
+                                                    s.settings.preset_dir.join("models.ini")
+                                                };
                                                 std::process::Command::new("notepad.exe").arg(p).spawn().ok();
                                             })),
                                     )
-                                    .child(div().id("settings").child("Settings").on_click(
-                                        cx.listener(|this, _, _, _| {
+                                    .child(div().id("settings").child("Settings").on_click(cx.listener(
+                                        |this, _, _, _| {
                                             this.state.borrow().settings.save();
                                             std::process::Command::new("notepad.exe")
                                                 .arg(settings::config_path())
                                                 .spawn()
                                                 .ok();
-                                        }),
-                                    )),
+                                        },
+                                    ))),
                             ),
                     ),
             )
     }
+}
+
+/// gpui ends the application with its last window, which for a tray tool is the moment
+/// you look away from the flyout. This one is never shown and never closed, so the icon
+/// stays in the tray and the server keeps running.
+struct Keeper;
+
+impl Render for Keeper {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn keep_alive(cx: &mut App) {
+    cx.open_window(
+        WindowOptions {
+            show: false,
+            focus: false,
+            kind: WindowKind::PopUp,
+            titlebar: None,
+            is_resizable: false,
+            is_minimizable: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(-4000.0), px(-4000.0)),
+                size: size(px(1.0), px(1.0)),
+            })),
+            ..Default::default()
+        },
+        |_, cx| cx.new(|_| Keeper),
+    )
+    .ok();
 }
 
 fn open_url(url: &str) {
@@ -573,15 +807,33 @@ fn open_flyout(cx: &mut App, state: Rc<RefCell<AppState>>) {
 fn main() {
     Application::new().run(|cx: &mut App| {
         let settings = Settings::load();
-        let models = preset::list();
+        let builds = engine::builds(&settings);
+        // What was in use last time, when its binary is still there; otherwise the first
+        // engine this machine has.
+        let kind = Kind::from_str(&settings.engine)
+            .filter(|k| builds.iter().any(|b| b.kind == *k))
+            .or_else(|| builds.first().map(|b| b.kind))
+            .unwrap_or(Kind::Strata);
+        let build = settings
+            .build
+            .as_ref()
+            .and_then(|p| builds.iter().find(|b| &b.path == p).cloned())
+            .or_else(|| builds.iter().find(|b| b.kind == kind).cloned());
+        let models = engine::models(kind, &settings);
         let state = Rc::new(RefCell::new(AppState {
             server: Server::new(settings.port),
             probe: stats::Probe::new(),
             window: None,
             opened_at: None,
             model: models.first().cloned().unwrap_or_default(),
+            kind,
+            builds,
+            build,
+            models,
             settings,
         }));
+
+        keep_alive(cx);
 
         // Started by hand: show the sheet. Started by the Run key at login: stay in the
         // tray and say nothing, which is what a login item should do.
@@ -636,9 +888,9 @@ fn main() {
                 (s.window, s.opened_at)
             };
             if let Some(w) = window {
-                // A flyout goes away when you look elsewhere, like the tray flyouts
-                // Windows itself puts there. The grace keeps the opening click from
-                // closing it before it has been drawn.
+                // A flyout goes away when you look elsewhere, like the ones Windows puts
+                // there itself. The grace keeps the opening click from closing it before
+                // it has been drawn.
                 let settled = opened_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
                 let keep = w
                     .update(cx, |_, window, cx| {
