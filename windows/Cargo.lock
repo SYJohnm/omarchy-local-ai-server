@@ -3301,6 +3301,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "tray-icon",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 

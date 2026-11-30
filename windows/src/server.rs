@@ -44,6 +44,9 @@ pub struct Server {
     pub log: Vec<String>,
     /// Recent decode rates, for the sparkline.
     pub history: Vec<f32>,
+    /// Experts the load fitted in VRAM, out of all of them: what share of the model the
+    /// card actually carries.
+    pub experts: Option<(u32, u32)>,
 }
 
 pub fn exe() -> PathBuf {
@@ -76,11 +79,23 @@ impl Server {
             prefill: 0.0,
             log: Vec::new(),
             history: Vec::new(),
+            experts: None,
         }
     }
 
     pub fn running(&self) -> bool {
         self.child.is_some()
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+
+    /// How much of the model the card carries, 0.0 to 1.0, once the load has said so.
+    pub fn gpu_share(&self) -> Option<f32> {
+        self.experts
+            .filter(|(_, all)| *all > 0)
+            .map(|(resident, all)| resident as f32 / all as f32)
     }
 
     pub fn serve(&mut self, preset: &PathBuf, port: u16) {
@@ -112,6 +127,7 @@ impl Server {
     fn start(&mut self, args: Vec<String>, state: State) {
         self.log.clear();
         self.history.clear();
+        self.experts = None;
         self.rate = 0.0;
         self.prefill = 0.0;
         match Command::new(exe())
@@ -181,6 +197,9 @@ impl Server {
                 Event::State(s) => self.state = s,
                 Event::Exited(_) => {}
                 Event::Line(l) => {
+                    if let Some(e) = parse_experts(&l) {
+                        self.experts = Some(e);
+                    }
                     self.log.push(l);
                     if self.log.len() > LOG_LINES {
                         self.log.remove(0);
@@ -237,6 +256,18 @@ fn number_after(line: &str, word: &str) -> Option<f32> {
     after.contains("tok/s").then_some(v)
 }
 
+/// `... expert slots 3690 MB, resident experts 2826/10240`
+pub fn parse_experts(line: &str) -> Option<(u32, u32)> {
+    let after = line.split("resident experts").nth(1)?;
+    let field: String = after
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '/')
+        .collect();
+    let (a, b) = field.split_once('/')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
 pub fn parse_state(line: &str) -> Option<State> {
     if line.contains("] loaded ") {
         Some(State::Ready)
@@ -261,6 +292,13 @@ mod tests {
         assert_eq!(parse_prefill(done), Some(6.6));
         // the load plan mentions prefill in MB: not a rate
         assert_eq!(parse_prefill("plan: weights 2784 MB (KV 1038 MB, prefill 518 MB)"), None);
+    }
+
+    #[test]
+    fn reads_how_many_experts_the_card_took() {
+        let plan = "[12:02:19] plan: weights+state+scratch 2784 MB (KV 1038 MB for 100000 tokens, prefill 518 MB), expert slots 3690 MB, resident experts 2826/10240";
+        assert_eq!(parse_experts(plan), Some((2826, 10240)));
+        assert_eq!(parse_experts("[12:02:19] expert traffic: 11.4 MB per layer"), None);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 mod preset;
 mod server;
 mod settings;
+mod stats;
 mod theme;
 mod tray;
 
@@ -40,6 +41,7 @@ const KV_CHOICES: [&str; 4] = ["f16", "q8", "q4", "q2"];
 
 pub struct AppState {
     pub server: Server,
+    pub probe: stats::Probe,
     pub window: Option<WindowHandle<Sheet>>,
     pub opened_at: Option<Instant>,
     pub settings: Settings,
@@ -156,6 +158,91 @@ impl Sheet {
                     }))
                     .child(div().opacity(0.85).child(label))
                     .child(div().text_color(rgb(t.accent)).child(value)),
+            )
+    }
+
+    /// Four bars lit from the bottom up as the card takes more of the model, then one
+    /// small bar a measure. Same shapes as ServerGauges in the QML.
+    fn gauges(&self) -> impl IntoElement {
+        let t = self.theme;
+        let (share, st, rate, peak) = {
+            let s = self.state.borrow();
+            let peak = s.server.history.iter().cloned().fold(0.0f32, f32::max);
+            (s.server.gpu_share(), s.probe.get(), s.server.rate, peak)
+        };
+        let lit = share.map(|s| (s * 4.0 - 0.001).ceil() as i32).unwrap_or(0);
+
+        let mut stack = div().flex().flex_col().gap(px(1.0));
+        for i in 0..4 {
+            let on = share.is_some() && (4 - i) <= lit;
+            stack = stack.child(
+                div()
+                    .w(px(14.0))
+                    .h(px(3.0))
+                    .rounded(px(1.0))
+                    .border_1()
+                    .border_color(rgb(if on { t.accent } else { t.key_edge() }))
+                    .when(on, |d| d.bg(rgb(t.accent))),
+            );
+        }
+
+        let bar = |label: &'static str, part: f32| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .text_size(px(9.0))
+                        .opacity(0.55)
+                        .text_right()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .w(px(70.0))
+                        .h(px(5.0))
+                        .rounded(px(1.0))
+                        .border_1()
+                        .border_color(rgb(t.key_edge()))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(68.0 * part.clamp(0.0, 1.0)))
+                                .rounded(px(1.0))
+                                .bg(rgb(t.accent)),
+                        ),
+                )
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .py(px(3.0))
+            .child(stack)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .opacity(0.7)
+                    .child(match share {
+                        Some(s) => format!("GPU {}%", (s * 100.0).round()),
+                        None => "GPU ?".to_string(),
+                    }),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(bar(
+                        "VRAM",
+                        if st.vram_total_mb > 0 { st.vram_mb as f32 / st.vram_total_mb as f32 } else { 0.0 },
+                    ))
+                    .child(bar("CPU", st.cpu))
+                    .child(bar("t/s", if peak > 0.0 { rate / peak } else { 0.0 })),
             )
     }
 
@@ -331,6 +418,7 @@ impl Render for Sheet {
                                 preset::set(&m2, "kv", &format!("\"{}\"", KV_CHOICES[(i + 1) % KV_CHOICES.len()]));
                                 this.state.borrow_mut().restart_if_running();
                             }))
+                            .when(running, |d| d.child(self.gauges()))
                             .child(self.fact(
                                 "prefill",
                                 if prefill > 0.0 { format!("{prefill:.0} tok/s") } else { "-".into() },
@@ -488,6 +576,7 @@ fn main() {
         let models = preset::list();
         let state = Rc::new(RefCell::new(AppState {
             server: Server::new(settings.port),
+            probe: stats::Probe::new(),
             window: None,
             opened_at: None,
             model: models.first().cloned().unwrap_or_default(),
@@ -516,6 +605,8 @@ fn main() {
             let (tooltip, color, running) = {
                 let mut s = st.borrow_mut();
                 s.server.tick();
+                let pid = s.server.pid().unwrap_or(0);
+                s.probe.watch(pid);
                 let text = format!(
                     "{} · {}",
                     s.model,
