@@ -115,6 +115,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_name_keeps_both_ends() {
+        assert_eq!(middle("short.gguf", 30), "short.gguf");
+        let long = "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ3_M.gguf";
+        let cut = middle(long, 30);
+        assert_eq!(cut.chars().count(), 30);
+        assert!(cut.starts_with("Qwen3.6-35B"), "the start says which model");
+        assert!(cut.ends_with("IQ3_M.gguf"), "the end says which quantisation");
+        // two files of the same model at different quants stay apart
+        let a = middle("Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf", 30);
+        let b = middle("Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf", 30);
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn a_long_name_keeps_its_end() {
         assert_eq!(tail("short.gguf", 30), "short.gguf");
         let long = "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ3_M.gguf";
@@ -268,4 +282,19 @@ pub fn head(name: &str, budget: usize) -> String {
         return name.to_string();
     }
     format!("{}…", name.chars().take(budget - 1).collect::<String>())
+}
+
+/// A name too long for its row keeps both ends and loses the middle, which is what
+/// Windows itself does with a path: the start says which model, the end which quant.
+pub fn middle(name: &str, budget: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= budget || budget < 5 {
+        return name.to_string();
+    }
+    let keep = budget - 1;
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let a: String = chars[..head].iter().collect();
+    let b: String = chars[chars.len() - tail..].iter().collect();
+    format!("{a}…{b}")
 }

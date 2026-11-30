@@ -15,6 +15,7 @@ mod preset;
 mod server;
 mod settings;
 mod stats;
+mod taskbar;
 mod theme;
 mod tray;
 
@@ -503,7 +504,7 @@ impl Sheet {
             let shown = if value.is_empty() {
                 "-".to_string()
             } else {
-                preset::tail(&value, 26)
+                preset::middle(&value, 26)
             };
             return row.child(
                 div()
@@ -840,7 +841,7 @@ impl Sheet {
             let detail = strata
                 .then(|| preset::model_file(&m))
                 .flatten()
-                .map(|(p, s)| format!("{} · {}", preset::tail(&preset::file_name(&p), 30), preset::human_size(s)));
+                .map(|(p, s)| format!("{} · {}", preset::middle(&preset::file_name(&p), 30), preset::human_size(s)));
             list = list.child(
                 div()
                     .id(("model", i))
@@ -1047,7 +1048,7 @@ impl Sheet {
                 );
 
             for (i, entry) in entries.iter().enumerate() {
-                let shown = preset::tail(&entry.display().to_string(), 30);
+                let shown = preset::middle(&entry.display().to_string(), 30);
                 col = col.child(
                     div()
                         .flex()
@@ -1305,7 +1306,7 @@ impl Render for Sheet {
                                             .overflow_hidden()
                                             // a preset made from a file name can be far
                                             // wider than the sheet
-                                            .child(preset::head(&model, 26)),
+                                            .child(preset::middle(&model, 26)),
                                     )
                                     .child(
                                         div()
@@ -1466,7 +1467,10 @@ fn open_flyout(cx: &mut App, state: Rc<RefCell<AppState>>) {
             app_id: Some("io.github.syjohnm.local-ai-server".into()),
             ..Default::default()
         },
-        move |_, cx| cx.new(|_| Sheet::new(st)),
+        move |window, cx| {
+            taskbar::keep_out_of_taskbar(window);
+            cx.new(|_| Sheet::new(st))
+        },
     ) {
         let mut s = state.borrow_mut();
         s.window = Some(handle);

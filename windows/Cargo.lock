@@ -3302,6 +3302,7 @@ name = "local-ai-server-windows"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "raw-window-handle",
  "rfd",
  "serde_json",
  "tray-icon",
