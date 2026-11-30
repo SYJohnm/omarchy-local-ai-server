@@ -107,6 +107,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_projector_or_a_shard_is_not_a_model() {
+        assert!(is_model_file(Path::new(r"D:\m\Qwen-Q4_K_M.gguf")));
+        assert!(!is_model_file(Path::new(r"D:\m\mmproj-Qwen-f16.gguf")));
+        assert!(!is_model_file(Path::new(r"D:\m\Big-00002-of-00003.gguf")));
+        assert!(!is_model_file(Path::new(r"D:\m\SHA256SUMS")));
+    }
+
+    #[test]
     fn a_long_name_keeps_its_end() {
         assert_eq!(tail("short.gguf", 30), "short.gguf");
         let long = "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-IQ3_M.gguf";
@@ -126,4 +134,138 @@ mod tests {
         // a commented-out key is not the real one
         assert_eq!(set_in("# ctx = 9\nctx = 5\n", "ctx", "7"), "# ctx = 9\nctx = 7\n");
     }
+}
+
+/// Folders worth scanning when the settings name none: wherever the presets already
+/// point, three levels up, which for `<root>/<publisher>/<model>/file.gguf` is the
+/// whole collection.
+pub fn guessed_dirs() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = list()
+        .iter()
+        .filter_map(|m| get(m, "model"))
+        .filter_map(|p| {
+            PathBuf::from(p)
+                .parent()
+                .and_then(|d| d.parent())
+                .and_then(|d| d.parent())
+                .map(PathBuf::from)
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A found model reads best as its folder plus its quantisation: the folder is the
+/// model's name, while the tail of the file is only ever the same publisher again.
+pub fn found_label(path: &Path) -> String {
+    let folder = path
+        .parent()
+        .and_then(|d| d.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let quant = stem.rsplit('-').next().unwrap_or("").to_string();
+    let name = if folder.chars().count() > 21 {
+        format!("{}…", folder.chars().take(21).collect::<String>())
+    } else {
+        folder
+    };
+    if quant.is_empty() || name.contains(&quant) {
+        name
+    } else {
+        format!("{name} {quant}")
+    }
+}
+
+/// A GGUF on disk that no preset points at yet.
+pub struct Found {
+    pub path: PathBuf,
+    /// The folder it was found under, one level below the scanned root: the publisher.
+    pub group: String,
+    pub size: u64,
+}
+
+/// Every .gguf under these folders, minus the projectors, minus what a preset already
+/// names. Four levels deep covers `<root>/<publisher>/<model>/<file>` with room to spare.
+pub fn scan(dirs: &[PathBuf]) -> Vec<Found> {
+    let taken: Vec<String> = list()
+        .iter()
+        .filter_map(|m| get(m, "model"))
+        .map(|p| p.replace('\\', "/").to_lowercase())
+        .collect();
+    let mut out = Vec::new();
+    for root in dirs {
+        walk(root, root, 0, &mut out);
+    }
+    out.retain(|f| {
+        let p = f.path.display().to_string().replace('\\', "/").to_lowercase();
+        !taken.contains(&p)
+    });
+    out.sort_by(|a, b| (&a.group, &a.path).cmp(&(&b.group, &b.path)));
+    out
+}
+
+fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Found>) {
+    if depth > 3 {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(root, &path, depth + 1, out);
+        } else if is_model_file(&path) {
+            let group = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|r| r.components().next())
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .unwrap_or_else(|| "models".into());
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(Found { path, group, size });
+        }
+    }
+}
+
+/// A projector is not a model, and neither is a shard past the first.
+fn is_model_file(p: &Path) -> bool {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.contains("-of-0")
+}
+
+/// Write a preset for a GGUF that has none, keeping the settings of `like` where there
+/// is one, so a new model starts from the tuning that already works on this machine.
+pub fn create(gguf: &Path, like: Option<&str>) -> String {
+    let stem = gguf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let slug: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '-' })
+        .collect();
+    let base = like.map(read).unwrap_or_default();
+    let mut text = if base.trim().is_empty() {
+        format!("# {stem}\nctx = 32768\nkv = \"q8\"\ngpu = true\n")
+    } else {
+        base
+    };
+    // calibration belongs to the file it was measured on, not to the next one
+    for key in ["chunk", "mtp", "short"] {
+        text = text
+            .lines()
+            .filter(|l| !l.split_once('=').is_some_and(|(k, _)| k.trim() == key))
+            .map(|l| format!("{l}\n"))
+            .collect();
+    }
+    text = set_in(&text, "model", &format!("\"{}\"", gguf.display().to_string().replace('\\', "/")));
+    text = set_in(&text, "alias", &format!("\"{stem}\""));
+    std::fs::write(dir().join(format!("strata-{slug}.toml")), text).ok();
+    slug
+}
+
+/// A name cut from the end, keeping the start, for places where the first words are
+/// what tell two models apart.
+pub fn head(name: &str, budget: usize) -> String {
+    if name.chars().count() <= budget {
+        return name.to_string();
+    }
+    format!("{}…", name.chars().take(budget - 1).collect::<String>())
 }

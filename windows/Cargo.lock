@@ -3300,6 +3300,7 @@ name = "local-ai-server-windows"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "serde_json",
  "tray-icon",
  "windows-sys 0.61.2",
  "winreg",

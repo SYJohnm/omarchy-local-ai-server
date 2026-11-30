@@ -14,6 +14,42 @@ use std::thread;
 use std::time::Duration;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A job the server is put into, so it cannot outlive the panel. Whatever ends the
+/// panel - Quit, the task manager, a crash - closes the last handle to the job and
+/// Windows stops everything inside it. Without this a hard kill leaves a server behind
+/// on the port, which the next panel can only report as someone else's and adopt.
+fn kill_on_close_job() -> Option<isize> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        SetInformationJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    static JOB: OnceLock<Option<isize>> = OnceLock::new();
+    *JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        (ok != 0).then_some(job as isize)
+    })
+}
+
+fn put_in_job(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    if let Some(job) = kill_on_close_job() {
+        unsafe { AssignProcessToJobObject(job as *mut _, child.as_raw_handle() as *mut _) };
+    }
+}
 const LOG_LINES: usize = 400;
 
 #[derive(PartialEq, Clone, Debug)]
@@ -154,6 +190,7 @@ impl Server {
         {
             Err(e) => self.state = State::Failed(e.to_string()),
             Ok(mut child) => {
+                put_in_job(&child);
                 let streams: Vec<Box<dyn Read + Send>> = [
                     child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
                     child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),

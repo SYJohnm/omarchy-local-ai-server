@@ -15,6 +15,8 @@ pub struct Settings {
     pub llama_dir: PathBuf,
     /// Binaries the user named by hand; nothing is scanned for outside the folders above.
     pub forks: Vec<PathBuf>,
+    /// Folders scanned for .gguf files that no preset names yet.
+    pub model_dirs: Vec<PathBuf>,
     pub engine: String,
     pub build: Option<PathBuf>,
     pub port: u16,
@@ -29,6 +31,7 @@ impl Default for Settings {
             preset_dir: dirs_models(),
             llama_dir: home().join("someProjects").join("llamacpp"),
             forks: Vec::new(),
+            model_dirs: Vec::new(),
             engine: "strata".into(),
             build: None,
             port: 8080,
@@ -64,6 +67,9 @@ impl Settings {
             match k {
                 "preset_dir" => s.preset_dir = PathBuf::from(v),
                 "llama_dir" => s.llama_dir = PathBuf::from(v),
+                "model_dirs" => {
+                    s.model_dirs = v.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
+                }
                 "forks" => {
                     s.forks = v.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
                 }
@@ -95,11 +101,20 @@ impl Settings {
             None => "system",
         };
         let accent = self.accent.map(|a| format!("#{a:06x}")).unwrap_or_else(|| "system".into());
+        let join = |v: &Vec<PathBuf>| {
+            v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(";")
+        };
+        // Every key, every time: a save that wrote only some of them would drop the rest.
         std::fs::write(
             p,
             format!(
-                "preset_dir = {}\nport = {}\naccent = {}\ntheme = {}\n",
+                "preset_dir = {}\nllama_dir = {}\nmodel_dirs = {}\nforks = {}\nengine = {}\nbuild = {}\nport = {}\naccent = {}\ntheme = {}\n",
                 self.preset_dir.display(),
+                self.llama_dir.display(),
+                join(&self.model_dirs),
+                join(&self.forks),
+                self.engine,
+                self.build.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "auto".into()),
                 self.port,
                 accent,
                 theme

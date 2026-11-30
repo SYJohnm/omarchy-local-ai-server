@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod engine;
+mod harness;
 mod llama;
 mod preset;
 mod server;
@@ -61,6 +62,10 @@ pub struct AppState {
     pub builds: Vec<Build>,
     pub build: Option<Build>,
     pub models: Vec<String>,
+    /// GGUFs on disk that no preset names yet.
+    pub found: Vec<preset::Found>,
+    /// What just happened, shown for a few seconds under the keys.
+    pub note: Option<(String, Instant)>,
 }
 
 impl AppState {
@@ -75,11 +80,60 @@ impl AppState {
             .collect()
     }
 
+    /// Where to look for bare GGUFs: what the settings say, else where the presets point.
+    fn model_dirs(&self) -> Vec<std::path::PathBuf> {
+        if self.settings.model_dirs.is_empty() {
+            preset::guessed_dirs()
+        } else {
+            self.settings.model_dirs.clone()
+        }
+    }
+
+    fn rescan(&mut self) {
+        self.models = engine::models(self.kind, &self.settings);
+        self.found = if self.kind == Kind::Strata {
+            preset::scan(&self.model_dirs())
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn say(&mut self, what: impl Into<String>) {
+        self.note = Some((what.into(), Instant::now()));
+    }
+
+    /// What a harness needs to be pointed at this server.
+    fn target(&self) -> harness::Target {
+        let alias = match self.kind {
+            Kind::Strata => preset::get(&self.model, "alias").unwrap_or_else(|| self.model.clone()),
+            _ => self.model.clone(),
+        };
+        let ctx = match self.kind {
+            Kind::Strata => preset::get(&self.model, "ctx").and_then(|v| v.parse().ok()).unwrap_or(0),
+            Kind::LlamaCpp => {
+                let args = engine::ini_args(&self.settings.preset_dir.join("models.ini"), &self.model);
+                args.iter()
+                    .position(|a| a == "--ctx-size")
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            }
+            Kind::Ollama => 0,
+        };
+        harness::Target {
+            base_url: format!("http://127.0.0.1:{}/v1", self.settings.port),
+            model: alias,
+            ctx,
+            port: self.settings.port,
+            label: format!("{} (local)", self.kind.label()),
+        }
+    }
+
     fn use_kind(&mut self, kind: Kind) {
         self.server.stop();
         self.kind = kind;
         self.build = self.builds_here().first().cloned();
-        self.models = engine::models(kind, &self.settings);
+        self.rescan();
         self.model = self.models.first().cloned().unwrap_or_default();
         self.settings.engine = kind.key().to_string();
         self.settings.build = self.build.as_ref().map(|b| b.path.clone());
@@ -116,6 +170,8 @@ pub struct Sheet {
     state: Rc<RefCell<AppState>>,
     theme: Theme,
     tab: Tab,
+    /// Which folders of found models are unfolded.
+    open_groups: std::collections::HashSet<String>,
 }
 
 impl Sheet {
@@ -128,6 +184,7 @@ impl Sheet {
             state,
             theme: Theme::system(accent, dark),
             tab: Tab::Server,
+            open_groups: std::collections::HashSet::new(),
         }
     }
 
@@ -421,7 +478,60 @@ impl Sheet {
                     "Something already listens on this port. It was not started here, so it is left alone.",
                 )
             }))
+            .child(self.harness_row(cx))
             .into_any_element()
+    }
+
+    /// Point an agent harness at this server: its address, the name the server answers
+    /// to, and the context it was started with, written into the harness's own file.
+    fn harness_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let note = {
+            let s = self.state.borrow();
+            s.note
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(6))
+                .map(|(what, _)| what.clone())
+        };
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .pt(px(8.0))
+            .child(div().text_size(px(11.0)).opacity(0.55).child("use in"));
+        for (i, h) in harness::ALL.into_iter().enumerate() {
+            let able = harness::installed(&h);
+            row = row.child(
+                div()
+                    .id(("harness", i))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .text_size(px(11.0))
+                    .bg(rgb(t.key_face(false)))
+                    .border_1()
+                    .border_color(rgb(t.key_edge()))
+                    .opacity(if able { 1.0 } else { 0.4 })
+                    .child(h.label)
+                    .when(able, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            let mut s = this.state.borrow_mut();
+                            let target = s.target();
+                            match harness::apply(&h, &target) {
+                                Ok(note) => s.say(format!("{}: {note}", h.label)),
+                                Err(e) => s.say(format!("{}: {e}", h.label)),
+                            }
+                            drop(s);
+                            cx.notify();
+                        }))
+                    }),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .children(note.map(|n| div().pt(px(2.0)).text_size(px(10.0)).opacity(0.55).child(n)))
     }
 
     /// Every model this engine can be asked for, and which one is loaded.
@@ -477,7 +587,87 @@ impl Sheet {
                     })),
             );
         }
-        list.into_any_element()
+        // What is on disk but has no preset yet: one line a model, under its folder.
+        let found = { self.state.borrow().found.len() };
+        if found > 0 {
+            let groups: Vec<(String, Vec<(usize, String, String)>)> = {
+                let s = self.state.borrow();
+                let mut g: Vec<(String, Vec<(usize, String, String)>)> = Vec::new();
+                for (i, f) in s.found.iter().enumerate() {
+                    let name = preset::found_label(&f.path);
+                    let size = preset::human_size(f.size);
+                    match g.iter_mut().find(|(k, _)| *k == f.group) {
+                        Some((_, v)) => v.push((i, name, size)),
+                        None => g.push((f.group.clone(), vec![(i, name, size)])),
+                    }
+                }
+                g
+            };
+            for (group, items) in groups {
+                let open = self.open_groups.contains(&group);
+                let count = items.len();
+                let key = group.clone();
+                list = list.child(
+                    div()
+                        .id(gpui::SharedString::from(format!("g-{group}")))
+                        .flex()
+                        .justify_between()
+                        .px(px(4.0))
+                        .py(px(2.0))
+                        .mt(px(4.0))
+                        .text_size(px(11.0))
+                        .opacity(0.55)
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.open_groups.remove(&key) {
+                                this.open_groups.insert(key.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(format!("{} {group}", if open { "-" } else { "+" }))
+                        .child(count.to_string()),
+                );
+                if !open {
+                    continue;
+                }
+                for (i, name, size) in items {
+                    list = list.child(
+                        div()
+                            .id(("found", i))
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .pl(px(14.0))
+                            .pr(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0))
+                            .opacity(0.8)
+                            .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut s = this.state.borrow_mut();
+                                let Some(f) = s.found.get(i) else { return };
+                                let like = s.models.first().cloned();
+                                let slug = preset::create(&f.path.clone(), like.as_deref());
+                                s.rescan();
+                                s.model = slug.clone();
+                                s.say(format!("preset strata-{slug}.toml written"));
+                                s.restart_if_running();
+                                drop(s);
+                                cx.notify();
+                            }))
+                            .child(name)
+                            .child(div().opacity(0.6).child(size)),
+                    );
+                }
+            }
+        }
+        div()
+            .id("models")
+            .size_full()
+            .overflow_y_scroll()
+            .child(list)
+            .into_any_element()
     }
 
     /// The knobs. For RustingStrata they are its preset, which is also what the command
@@ -639,7 +829,10 @@ impl Render for Sheet {
                                         div()
                                             .font_weight(FontWeight::BOLD)
                                             .opacity(if running { 1.0 } else { 0.6 })
-                                            .child(model.clone()),
+                                            .overflow_hidden()
+                                            // a preset made from a file name can be far
+                                            // wider than the sheet
+                                            .child(preset::head(&model, 26)),
                                     )
                                     .child(
                                         div()
@@ -831,8 +1024,12 @@ fn main() {
             builds,
             build,
             models,
+            found: Vec::new(),
+            note: None,
             settings,
         }));
+
+        state.borrow_mut().rescan();
 
         keep_alive(cx);
 
