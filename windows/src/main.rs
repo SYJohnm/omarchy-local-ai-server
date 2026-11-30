@@ -10,6 +10,7 @@
 
 mod engine;
 mod harness;
+mod help;
 mod llama;
 mod preset;
 mod server;
@@ -66,6 +67,8 @@ enum Field {
     Setting(&'static str),
     /// One more entry for a list of folders or binaries, typed rather than browsed.
     Append(&'static str),
+    /// A key of the current model's section in models.ini.
+    Ini(String),
 }
 
 /// The one row being typed into. gpui has no text field, so this is the whole of it:
@@ -419,6 +422,8 @@ impl Sheet {
         on_click: impl Fn(&mut Sheet, &mut Context<Sheet>) + 'static,
     ) -> impl IntoElement {
         let t = self.theme;
+        let label = label.into();
+        let help = help::for_row(id, label.as_ref());
         div()
             .flex()
             .flex_col()
@@ -435,11 +440,14 @@ impl Sheet {
                     .rounded(px(6.0))
                     .text_size(px(12.0))
                     .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
+                    .when_some(help, |d, text| {
+                        d.tooltip(move |_, cx| cx.new(|_| Tip { text: text.into(), theme: t }).into())
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         on_click(this, cx);
                         cx.notify();
                     }))
-                    .child(div().opacity(0.85).flex_none().child(label.into()))
+                    .child(div().opacity(0.85).flex_none().child(label))
                     .child(div().text_color(rgb(t.accent)).child(value.into())),
             )
     }
@@ -554,6 +562,8 @@ impl Sheet {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
+        let label = label.into();
+        let help = help::for_row(id, label.as_ref());
         let editing = self.editing.as_ref().filter(|e| e.field == field);
         let row = div().flex().flex_col().gap(px(2.0)).child(div().h(px(1.0)).bg(rgb(t.rule())));
 
@@ -576,6 +586,9 @@ impl Sheet {
                     .rounded(px(6.0))
                     .text_size(px(12.0))
                     .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
+                    .when_some(help, |d, text| {
+                        d.tooltip(move |_, cx| cx.new(|_| Tip { text: text.into(), theme: t }).into())
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let focus = cx.focus_handle();
                         focus.focus(window);
@@ -587,7 +600,7 @@ impl Sheet {
                         });
                         cx.notify();
                     }))
-                    .child(div().opacity(0.85).flex_none().child(label.into()))
+                    .child(div().opacity(0.85).flex_none().child(label.clone()))
                     .child(div().opacity(0.45).child(shown)),
             );
         };
@@ -640,7 +653,7 @@ impl Sheet {
                     }
                     cx.notify();
                 }))
-                .child(div().opacity(0.85).flex_none().child(label.into()))
+                .child(div().opacity(0.85).flex_none().child(label))
                 .child(
                     div()
                         .flex()
@@ -671,6 +684,12 @@ impl Sheet {
                     format!("\"{text}\"")
                 };
                 preset::set(&model, &key, &quoted);
+                s.restart_if_running();
+            }
+            Field::Ini(key) => {
+                let path = s.settings.preset_dir.join("models.ini");
+                let model = s.model.clone();
+                engine::set_ini(&path, &model, &key, &text);
                 s.restart_if_running();
             }
             Field::Append(key) => {
@@ -1453,17 +1472,29 @@ impl Sheet {
                 col.into_any_element()
             }
             Kind::LlamaCpp => {
-                let args = engine::ini_args(&dir.join("models.ini"), &model);
+                let (own, shared) = engine::ini_entries(&dir.join("models.ini"), &model);
                 let mut col = div().flex().flex_col();
-                let mut i = 0;
-                while i < args.len() {
-                    let key = args[i].trim_start_matches('-').to_string();
-                    let next_is_value = args.get(i + 1).is_some_and(|a| !a.starts_with("--"));
-                    let value = if next_is_value { args[i + 1].clone() } else { "on".into() };
-                    if key != "model" && key != "mmproj" {
-                        col = col.child(self.fact(key, value));
+                for (k, v) in own {
+                    if k == "model" || k == "mmproj" {
+                        col = col.child(self.fact(k, v));
+                        continue;
                     }
-                    i += if next_is_value { 2 } else { 1 };
+                    let id: &'static str = Box::leak(format!("ini-{k}").into_boxed_str());
+                    col = col.child(self.edit_row(id, k.clone(), v, Field::Ini(k), cx));
+                }
+                // The [*] block is every model's: editing one of these here would change
+                // them all, so they are shown as what they are and left alone.
+                if !shared.is_empty() {
+                    col = col.child(
+                        div()
+                            .pt(px(6.0))
+                            .text_size(px(10.0))
+                            .opacity(0.4)
+                            .child("inherited from [*], shared by every model"),
+                    );
+                    for (k, v) in shared {
+                        col = col.child(div().opacity(0.6).child(self.fact(k, v)));
+                    }
                 }
                 col.into_any_element()
             }
@@ -1715,6 +1746,29 @@ impl Render for Sheet {
                             }))
                     ),
             )
+    }
+}
+
+/// What a row says about itself when the pointer rests on it.
+struct Tip {
+    text: SharedString,
+    theme: Theme,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        div()
+            .max_w(px(260.0))
+            .p(px(6.0))
+            .rounded(px(3.0))
+            .bg(rgb(t.paper()))
+            .border_1()
+            .border_color(rgb(t.edge()))
+            .font_family(FONT)
+            .text_size(px(11.0))
+            .text_color(rgb(t.text))
+            .child(self.text.clone())
     }
 }
 

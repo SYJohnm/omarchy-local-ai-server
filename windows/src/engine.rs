@@ -370,6 +370,73 @@ mod tests {
     }
 
     #[test]
+    fn a_models_own_keys_and_the_ones_it_inherits_are_told_apart() {
+        let text = concat!(
+            "version = 1
+
+",
+            "[*]
+ctx-size=65536
+flash-attn=on
+
+",
+            "[Qwen]
+model=D:/a.gguf
+ctx-size=95000
+
+",
+            "[Other]
+model=D:/b.gguf
+",
+        );
+        let dir = std::env::temp_dir().join("lais-ini-2");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("models.ini");
+        std::fs::write(&p, text).unwrap();
+        let (own, shared) = ini_entries(&p, "Qwen");
+        assert!(own.iter().any(|(k, v)| k == "ctx-size" && v == "95000"));
+        // set by the model, so not offered as inherited
+        assert!(!shared.iter().any(|(k, _)| k == "ctx-size"));
+        assert!(shared.iter().any(|(k, v)| k == "flash-attn" && v == "on"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn writing_a_key_leaves_every_other_section_alone() {
+        let text = concat!(
+            "version = 1
+
+",
+            "[*]
+ctx-size=65536
+
+",
+            "[Qwen]
+model=D:/a.gguf
+ctx-size=95000
+
+",
+            "[Other]
+model=D:/b.gguf
+",
+        );
+        let out = set_ini_in(text, "Qwen", "ctx-size", "32768");
+        assert!(out.contains("[Qwen]
+model=D:/a.gguf
+ctx-size=32768"));
+        // the shared default and the other model are untouched
+        assert!(out.contains("[*]
+ctx-size=65536"));
+        assert!(out.contains("[Other]
+model=D:/b.gguf"));
+        // a key the section did not have goes in at its end, not into the next one
+        let added = set_ini_in(text, "Qwen", "threads", "6");
+        let qwen = added.split("[Qwen]").nth(1).unwrap().split('[').next().unwrap();
+        assert!(qwen.contains("threads=6"), "{qwen}");
+        assert!(added.contains("[Other]"));
+    }
+
+
     fn reads_llama_cpp_timings_and_tells_the_two_apart() {
         let pp = "prompt eval time =     123.45 ms /    23 tokens (    5.37 ms per token,   186.30 tokens per second)";
         let tg = "       eval time =    1234.50 ms /   128 runs   (    9.65 ms per token,   103.69 tokens per second)";
@@ -418,5 +485,78 @@ mod tests {
         // not in the rotation, but still named in both directions
         assert_eq!(Kind::from_str("systemone"), Some(Kind::SystemOne));
         assert!(!Kind::ALL.contains(&Kind::SystemOne));
+    }
+}
+
+/// The keys of a model's own section, and the ones it inherits from `[*]`. The panel
+/// shows them apart because changing an inherited one changes every model in the file.
+pub fn ini_entries(path: &Path, model: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let (mut own, mut shared) = (Vec::new(), Vec::new());
+    let mut section = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.to_string();
+            continue;
+        }
+        if t.starts_with('#') || t.starts_with(';') || !t.contains('=') {
+            continue;
+        }
+        let (k, v) = t.split_once('=').unwrap();
+        let pair = (k.trim().to_string(), v.trim().to_string());
+        if section == model {
+            own.push(pair);
+        } else if section == "*" {
+            shared.push(pair);
+        }
+    }
+    // a key the model sets itself is not inherited
+    shared.retain(|(k, _)| !own.iter().any(|(ok, _)| ok == k));
+    (own, shared)
+}
+
+/// Set `key=value` inside `[model]`, keeping the file's order, its comments and every
+/// other section. A key the section does not have yet is added at its end.
+pub fn set_ini_in(text: &str, model: &str, key: &str, value: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut section = String::new();
+    let mut done = false;
+    let mut end_of_section: Option<usize> = None;
+
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            // leaving the model's section without having found the key
+            if section == model && !done && end_of_section.is_none() {
+                end_of_section = Some(out.len());
+            }
+            section = inner.to_string();
+            out.push(line.to_string());
+            continue;
+        }
+        if section == model && !done && !t.starts_with('#') {
+            if let Some((k, _)) = t.split_once('=') {
+                if k.trim() == key {
+                    out.push(format!("{key}={value}"));
+                    done = true;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    if !done {
+        let at = end_of_section.unwrap_or(out.len());
+        // keep the blank line that separates sections below the new key
+        let at = (0..at).rev().find(|i| !out[*i].trim().is_empty()).map_or(at, |i| i + 1);
+        out.insert(at, format!("{key}={value}"));
+    }
+    out.join("\n") + "\n"
+}
+
+pub fn set_ini(path: &Path, model: &str, key: &str, value: &str) {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        std::fs::write(path, set_ini_in(&text, model, key, value)).ok();
     }
 }
