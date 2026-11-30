@@ -126,6 +126,7 @@ impl AppState {
             ctx,
             port: self.settings.port,
             label: format!("{} (local)", self.kind.label()),
+            engine: self.kind.key().to_string(),
         }
     }
 

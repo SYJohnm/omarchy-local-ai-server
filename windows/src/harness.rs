@@ -15,7 +15,10 @@ pub struct Target {
     pub model: String,
     pub ctx: u32,
     pub port: u16,
+    /// The engine's name for a human: what the harness should call this provider.
     pub label: String,
+    /// The engine's key: what the provider should be named in the file.
+    pub engine: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,15 +86,32 @@ fn write_pi(text: &str, t: &Target) -> Result<(String, String), String> {
         data["providers"] = serde_json::json!({});
     }
     let providers = data["providers"].as_object_mut().unwrap();
-    let key = providers
+    let found = providers
         .iter()
         .find(|(_, v)| same_url(v["baseUrl"].as_str().unwrap_or(""), &t.base_url))
-        .map(|(k, _)| k.clone())
-        .unwrap_or_else(|| format!("local-{}", t.port));
+        .map(|(k, _)| k.clone());
+
+    // The provider is named after the engine that answers on the port. Keeping the name
+    // a previous engine left behind would have pi offering "llamacpp" for a server that
+    // is RustingStrata: the entry is carried over, the wrong name is not.
+    let key = match found {
+        Some(old) if old == t.engine => old,
+        Some(old) => {
+            let entry = providers.remove(&old).unwrap_or_default();
+            let want = if providers.contains_key(&t.engine) {
+                format!("{}-{}", t.engine, t.port)
+            } else {
+                t.engine.clone()
+            };
+            providers.insert(want.clone(), entry);
+            want
+        }
+        None if !providers.contains_key(&t.engine) => t.engine.clone(),
+        None => format!("{}-{}", t.engine, t.port),
+    };
 
     let entry = providers.entry(key.clone()).or_insert_with(|| {
         serde_json::json!({
-            "name": t.label,
             "baseUrl": t.base_url,
             "api": "openai-completions",
             "apiKey": "local",
@@ -99,6 +119,7 @@ fn write_pi(text: &str, t: &Target) -> Result<(String, String), String> {
         })
     });
     entry["baseUrl"] = serde_json::json!(t.base_url);
+    entry["name"] = serde_json::json!(t.label);
 
     // Keep whatever the model entry already carried (reasoning, costs, input kinds).
     let mut m = entry["models"][0].clone();
@@ -221,12 +242,13 @@ mod tests {
             model: "Qwen3.6-35B-A3B-Uncensored".into(),
             ctx: 100000,
             port: 8080,
-            label: "Local server".into(),
+            label: "RustingStrata (local)".into(),
+            engine: "rustingstrata".into(),
         }
     }
 
     #[test]
-    fn pi_updates_the_provider_already_on_that_address_and_keeps_its_key() {
+    fn pi_reuses_the_provider_on_that_address_under_the_running_engines_name() {
         let before = r#"{
   "providers": {
     "llamacpp": {
@@ -240,10 +262,12 @@ mod tests {
 }"#;
         let (out, note) = write("pi", before, &target()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(note, "provider llamacpp");
-        // the existing provider is reused, not a second one added
+        // the entry is carried over, but it is no longer called llamacpp: the engine
+        // answering on that port is RustingStrata
+        assert_eq!(note, "provider rustingstrata");
+        assert!(v["providers"]["llamacpp"].is_null());
         assert_eq!(v["providers"].as_object().unwrap().len(), 2);
-        let m = &v["providers"]["llamacpp"]["models"][0];
+        let m = &v["providers"]["rustingstrata"]["models"][0];
         assert_eq!(m["id"], "Qwen3.6-35B-A3B-Uncensored");
         assert_eq!(m["contextWindow"], 100000);
         // what the entry already carried survives
@@ -256,10 +280,22 @@ mod tests {
     fn pi_adds_a_provider_when_no_file_exists_yet() {
         let (out, note) = write("pi", "", &target()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(note, "provider local-8080");
-        assert_eq!(v["providers"]["local-8080"]["api"], "openai-completions");
-        assert_eq!(v["providers"]["local-8080"]["models"][0]["maxTokens"], 8192);
+        assert_eq!(note, "provider rustingstrata");
+        assert_eq!(v["providers"]["rustingstrata"]["api"], "openai-completions");
+        assert_eq!(v["providers"]["rustingstrata"]["name"], "RustingStrata (local)");
+        assert_eq!(v["providers"]["rustingstrata"]["models"][0]["maxTokens"], 8192);
         assert!(write("pi", "{ not json", &target()).is_err());
+    }
+
+    #[test]
+    fn pi_keeps_another_engines_provider_out_of_the_way() {
+        // a provider already called rustingstrata, but pointing somewhere else
+        let before = r#"{"providers":{"rustingstrata":{"baseUrl":"http://127.0.0.1:9000/v1","models":[]}}}"#;
+        let (out, note) = write("pi", before, &target()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(note, "provider rustingstrata-8080");
+        assert_eq!(v["providers"]["rustingstrata"]["baseUrl"], "http://127.0.0.1:9000/v1");
+        assert_eq!(v["providers"]["rustingstrata-8080"]["baseUrl"], "http://127.0.0.1:8080/v1");
     }
 
     #[test]
