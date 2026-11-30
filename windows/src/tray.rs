@@ -75,6 +75,9 @@ impl Tray {
         }
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            // Left is the flyout and right is the menu. Without this the menu opens on
+            // both, so a left click flashed it before the sheet appeared.
+            .with_menu_on_left_click(false)
             .with_tooltip("Local AI Server")
             .with_icon(mark(Pose::Lying, 1.0, (130, 136, 143)))
             .build()
