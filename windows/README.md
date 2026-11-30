@@ -45,7 +45,7 @@ light/dark mode, both read from the registry.
 | What | Where |
 |---|---|
 | A model's settings | `strata-<name>.toml`, or `models.ini` for llama.cpp |
-| The panel's own | `%APPDATA%\local-ai-server\settings.ini` |
+| The panel's own | `%APPDATA%\local-ai-server\settings.json` |
 | Start on login | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with `--background` |
 
 The presets are the same files `rustingstrata serve --preset` reads and
@@ -54,16 +54,25 @@ apart: calibrate from either and both see the result.
 
 `settings.ini`:
 
-```ini
-preset_dir = C:\Users\you\models
-llama_dir  = C:\Users\you\someProjects\llamacpp
-forks      =                 ; extra binaries, separated by ;
-engine     = strata          ; or llamacpp, or ollama
-build      = auto            ; or the full path to one
-port       = 8080
-accent     = system          ; or #0078d4
-theme      = system          ; or dark, or light
+```json
+{
+  "preset_dir": "C:\Users\you\models",
+  "llama_dirs": ["C:\Users\you\someProjects\llamacpp"],
+  "model_dirs": [],
+  "forks": [],
+  "engine": "strata",
+  "build": "auto",
+  "port": 8080,
+  "accent": "system",
+  "theme": "system"
+}
 ```
+
+JSON because half of these are lists. An INI would have had to join them with a
+separator that is also its comment character, and a list of paths joined into one
+string is a list pretending to be a string. An older `settings.ini` is read once and
+written back as JSON. `model_dirs` empty means the folders are guessed from where the
+presets point; naming one takes over.
 
 ## Build
 
@@ -101,5 +110,6 @@ writes the Run key itself.
 - No tooltips on the rows.
 - The editor is one line: no selection, no caret movement, no clipboard. Ctrl+U clears
   it and Ctrl+A selects it again.
+- The sheet stays up until the `-` in its corner, or the tray icon, puts it away.
 - llama.cpp's `models.ini` is read but not yet written: its Tuning page shows the flags
   without letting them be typed into.

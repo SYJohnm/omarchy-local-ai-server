@@ -91,9 +91,11 @@ pub fn builds(settings: &Settings) -> Vec<Build> {
         out.extend(build_from(Kind::Strata, p));
     }
 
-    // llama.cpp: every checkout under the builds folder, each named after its folder.
-    for dir in std::fs::read_dir(&settings.llama_dir).into_iter().flatten().flatten() {
-        out.extend(build_from(Kind::LlamaCpp, dir.path().join("llama-server.exe")));
+    // llama.cpp: every checkout under each builds folder, named after its own folder.
+    for root in &settings.llama_dirs {
+        for dir in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            out.extend(build_from(Kind::LlamaCpp, dir.path().join("llama-server.exe")));
+        }
     }
     if let Some(p) = exe_on_path("llama-server.exe") {
         out.extend(build_from(Kind::LlamaCpp, p));

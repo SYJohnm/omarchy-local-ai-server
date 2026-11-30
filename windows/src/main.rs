@@ -37,6 +37,8 @@ const FLYOUT: (f32, f32) = (380.0, 430.0);
 /// The plugin's icon set, same nf-fa-* codepoints as Panel.qml.
 mod icon {
     pub const CHECK: &str = "\u{f00c}";
+    pub const MINUS: &str = "\u{f068}";
+    pub const REMOVE: &str = "\u{f00d}";
     pub const REFRESH: &str = "\u{f021}";
     pub const WARNING: &str = "\u{f071}";
 }
@@ -59,6 +61,8 @@ enum Field {
     Preset(String),
     /// A key of the panel's own settings.
     Setting(&'static str),
+    /// One more entry for a list of folders or binaries, typed rather than browsed.
+    Append(&'static str),
 }
 
 /// The one row being typed into. gpui has no text field, so this is the whole of it:
@@ -70,6 +74,14 @@ struct Editing {
     /// The value is selected when the row opens, so the first key replaces it rather
     /// than appending to it - which is what every other field in Windows does.
     fresh: bool,
+}
+
+/// What a Browse button is picking, and where it goes when it comes back.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pick {
+    LlamaDir,
+    ModelDir,
+    Fork,
 }
 
 pub struct AppState {
@@ -87,6 +99,13 @@ pub struct AppState {
     pub found: Vec<preset::Found>,
     /// What just happened, shown for a few seconds under the keys.
     pub note: Option<(String, Instant)>,
+    /// Explorer runs on its own thread, so what it picked comes back through here.
+    /// None means it was cancelled, which still has to be heard: the sheet stays open
+    /// while a dialog is up, and would otherwise stay open for good.
+    pub picked: (
+        std::sync::mpsc::Sender<(Pick, Vec<std::path::PathBuf>)>,
+        std::sync::mpsc::Receiver<(Pick, Vec<std::path::PathBuf>)>,
+    ),
 }
 
 impl AppState {
@@ -117,6 +136,80 @@ impl AppState {
         } else {
             Vec::new()
         };
+    }
+
+    /// Open Explorer on a thread of its own: the dialog is modal and the panel's own
+    /// loop has a server to keep watching.
+    /// The list a settings key stands for.
+    fn list_mut(&mut self, key: &str) -> &mut Vec<std::path::PathBuf> {
+        match key {
+            "llama_dirs" => &mut self.settings.llama_dirs,
+            "forks" => &mut self.settings.forks,
+            _ => &mut self.settings.model_dirs,
+        }
+    }
+
+    fn drop_from(&mut self, key: &str, i: usize) {
+        let list = self.list_mut(key);
+        if i < list.len() {
+            let gone = list.remove(i);
+            self.settings.save();
+            self.builds = engine::builds(&self.settings);
+            self.rescan();
+            self.say(format!("removed {}", preset::tail(&gone.display().to_string(), 30)));
+        }
+    }
+
+    fn browse(&mut self, what: Pick) {
+        let tx = self.picked.0.clone();
+        let start = match what {
+            Pick::LlamaDir => self.settings.llama_dirs.first().cloned(),
+            Pick::ModelDir => self.model_dirs().first().cloned(),
+            Pick::Fork => self.settings.llama_dirs.first().cloned(),
+        };
+        std::thread::spawn(move || {
+            let mut d = rfd::FileDialog::new();
+            if let Some(dir) = start.filter(|p| p.exists()) {
+                d = d.set_directory(dir);
+            }
+            // several at a time: models and forks are rarely all in one place
+            let got = match what {
+                Pick::Fork => d
+                    .set_title("Pick server binaries")
+                    .add_filter("server", &["exe"])
+                    .pick_files(),
+                _ => d.set_title("Pick folders").pick_folders(),
+            };
+            tx.send((what, got.unwrap_or_default())).ok();
+        });
+    }
+
+    /// Add what Explorer gave back, if it is not already there.
+    fn take_picked(&mut self) -> bool {
+        let mut any = false;
+        while let Ok((what, got)) = self.picked.1.try_recv() {
+            any = true;
+            if got.is_empty() {
+                continue;
+            }
+            let list = match what {
+                Pick::LlamaDir => &mut self.settings.llama_dirs,
+                Pick::ModelDir => &mut self.settings.model_dirs,
+                Pick::Fork => &mut self.settings.forks,
+            };
+            let before = list.len();
+            for path in got {
+                if !list.contains(&path) {
+                    list.push(path);
+                }
+            }
+            let added = list.len() - before;
+            self.settings.save();
+            self.builds = engine::builds(&self.settings);
+            self.rescan();
+            self.say(format!("added {added}"));
+        }
+        any
     }
 
     fn say(&mut self, what: impl Into<String>) {
@@ -520,6 +613,18 @@ impl Sheet {
                 preset::set(&model, &key, &quoted);
                 s.restart_if_running();
             }
+            Field::Append(key) => {
+                if !text.is_empty() {
+                    let path = std::path::PathBuf::from(&text);
+                    let list = s.list_mut(key);
+                    if !list.contains(&path) {
+                        list.push(path);
+                    }
+                    s.settings.save();
+                    s.builds = engine::builds(&s.settings);
+                    s.rescan();
+                }
+            }
             Field::Setting(key) => {
                 let paths = |v: &str| -> Vec<std::path::PathBuf> {
                     v.split(';')
@@ -530,7 +635,7 @@ impl Sheet {
                 };
                 match key {
                     "preset_dir" => s.settings.preset_dir = std::path::PathBuf::from(&text),
-                    "llama_dir" => s.settings.llama_dir = std::path::PathBuf::from(&text),
+                    "llama_dirs" => s.settings.llama_dirs = paths(&text),
                     "model_dirs" => s.settings.model_dirs = paths(&text),
                     "forks" => s.settings.forks = paths(&text),
                     "port" => {
@@ -677,13 +782,6 @@ impl Sheet {
     /// to, and the context it was started with, written into the harness's own file.
     fn harness_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let note = {
-            let s = self.state.borrow();
-            s.note
-                .as_ref()
-                .filter(|(_, at)| at.elapsed() < Duration::from_secs(6))
-                .map(|(what, _)| what.clone())
-        };
         let mut row = div()
             .flex()
             .items_center()
@@ -718,11 +816,7 @@ impl Sheet {
                     }),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .child(row)
-            .children(note.map(|n| div().pt(px(2.0)).text_size(px(10.0)).opacity(0.55).child(n)))
+        row
     }
 
     /// Every model this engine can be asked for, and which one is loaded.
@@ -862,30 +956,16 @@ impl Sheet {
     }
 
     /// The panel's own settings, so none of them needs the file opened.
+    /// The panel's own settings, so none of them needs a file opened. A list is one
+    /// row an entry, each with the mark that takes it off the page, under a header that
+    /// adds to it - by hand or through Explorer, which takes several at a time.
     fn settings_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (st, dark) = {
+        let t = self.theme;
+        let (scalars, lists, dark) = {
             let s = self.state.borrow();
             (
                 [
                     ("preset_dir", s.settings.preset_dir.display().to_string()),
-                    ("llama_dir", s.settings.llama_dir.display().to_string()),
-                    (
-                        "model_dirs",
-                        s.model_dirs()
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(";"),
-                    ),
-                    (
-                        "forks",
-                        s.settings
-                            .forks
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(";"),
-                    ),
                     ("port", s.settings.port.to_string()),
                     (
                         "accent",
@@ -895,19 +975,134 @@ impl Sheet {
                             .unwrap_or_else(|| "system".into()),
                     ),
                 ],
+                [
+                    ("llama_dirs", Pick::LlamaDir, s.settings.llama_dirs.clone()),
+                    ("model_dirs", Pick::ModelDir, s.model_dirs()),
+                    ("forks", Pick::Fork, s.settings.forks.clone()),
+                ],
                 s.settings.dark,
             )
         };
+        let guessing = self.state.borrow().settings.model_dirs.is_empty();
         let login = settings::start_on_login();
         let theme_now = match dark {
             None => "system",
             Some(true) => "dark",
             Some(false) => "light",
         };
+
         let mut col = div().flex().flex_col();
-        for (key, value) in st {
+        for (key, value) in scalars {
             col = col.child(self.edit_row(key, key, value, Field::Setting(key), cx));
         }
+
+        for (key, what, entries) in lists {
+            let small_key = |id: String, label: &'static str| {
+                div()
+                    .id(gpui::SharedString::from(id))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .text_size(px(10.0))
+                    .bg(rgb(t.key_face(false)))
+                    .border_1()
+                    .border_color(rgb(t.key_edge()))
+                    .child(label)
+            };
+            col = col
+                .child(div().h(px(1.0)).bg(rgb(t.rule())))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .py(px(2.0))
+                        .px(px(4.0))
+                        .text_size(px(12.0))
+                        .child(div().opacity(0.85).child(key))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .child(small_key(format!("type-{key}"), "type").on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        let focus = cx.focus_handle();
+                                        focus.focus(window);
+                                        this.editing = Some(Editing {
+                                            field: Field::Append(key),
+                                            buffer: String::new(),
+                                            focus,
+                                            fresh: false,
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(small_key(format!("browse-{key}"), "browse").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.state.borrow_mut().browse(what);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                );
+
+            for (i, entry) in entries.iter().enumerate() {
+                let shown = preset::tail(&entry.display().to_string(), 30);
+                col = col.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(4.0))
+                        .pl(px(12.0))
+                        .pr(px(4.0))
+                        .py(px(1.0))
+                        .text_size(px(11.0))
+                        .child(div().opacity(if guessing && key == "model_dirs" { 0.4 } else { 0.7 }).child(shown))
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!("drop-{key}-{i}")))
+                                .px(px(4.0))
+                                .rounded(px(3.0))
+                                .opacity(0.35)
+                                .hover(|s| s.opacity(1.0).bg(rgb(theme::tint(t.bg, t.text, 0.12))))
+                                .child(icon::REMOVE)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.borrow_mut().drop_from(key, i);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
+            // the row being typed into, when this is the list it belongs to
+            if self.editing.as_ref().is_some_and(|e| e.field == Field::Append(key)) {
+                col = col.child(
+                    div()
+                        .pl(px(12.0))
+                        .child(self.edit_row("append", "add", String::new(), Field::Append(key), cx)),
+                );
+            }
+            if entries.is_empty() {
+                col = col.child(
+                    div()
+                        .pl(px(12.0))
+                        .py(px(1.0))
+                        .text_size(px(11.0))
+                        .opacity(0.3)
+                        .child("none"),
+                );
+            } else if guessing && key == "model_dirs" {
+                col = col.child(
+                    div()
+                        .pl(px(12.0))
+                        .text_size(px(10.0))
+                        .opacity(0.4)
+                        .child("guessed from the presets; adding one takes over"),
+                );
+            }
+        }
+
         col.child(self.choice("theme", "theme", theme_now, cx, move |this, _| {
             let mut s = this.state.borrow_mut();
             s.settings.dark = match s.settings.dark {
@@ -927,15 +1122,9 @@ impl Sheet {
                 settings::set_start_on_login(!login).ok();
             },
         ))
-        .child(
-            div()
-                .pt(px(6.0))
-                .text_size(px(10.0))
-                .opacity(0.45)
-                .child("click a value to type it; enter writes, escape leaves it"),
-        )
         .into_any_element()
     }
+
 
     /// The knobs. For RustingStrata they are its preset, which is also what the command
     /// line reads; for llama.cpp they are the model's section of models.ini.
@@ -1014,6 +1203,14 @@ impl Render for Sheet {
             )
         };
         let tone = Sheet::tone(&t, &state);
+        // What just happened, for a few seconds, wherever it happened.
+        let note = {
+            let s = self.state.borrow();
+            s.note
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(6))
+                .map(|(what, _)| what.clone())
+        };
         let page = match self.tab {
             Tab::Server => self.server_page(cx),
             Tab::Model => self.model_page(cx),
@@ -1112,11 +1309,38 @@ impl Render for Sheet {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
                                             .flex_none()
-                                            .text_color(if running { rgb(tone) } else { rgb(t.text) })
-                                            .opacity(if running { 0.95 } else { 0.5 })
-                                            .child(Sheet::status_text(&state, rate)),
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(if running {
+                                                        rgb(tone)
+                                                    } else {
+                                                        rgb(t.text)
+                                                    })
+                                                    .opacity(if running { 0.95 } else { 0.5 })
+                                                    .child(Sheet::status_text(&state, rate)),
+                                            )
+                                            // put the sheet away; the icon brings it back
+                                            .child(
+                                                div()
+                                                    .id("hide")
+                                                    .px(px(5.0))
+                                                    .rounded(px(3.0))
+                                                    .text_size(px(11.0))
+                                                    .opacity(0.5)
+                                                    .hover(|s| {
+                                                        s.opacity(1.0)
+                                                            .bg(rgb(theme::tint(t.bg, t.text, 0.12)))
+                                                    })
+                                                    .child(icon::MINUS)
+                                                    .on_click(cx.listener(|_, _, window, _| {
+                                                        window.remove_window();
+                                                    })),
+                                            ),
                                     ),
                             )
                             .child(tab_row)
@@ -1160,37 +1384,13 @@ impl Render for Sheet {
                                         open_url(&format!("http://127.0.0.1:{port}/"));
                                     })),
                             )
-                            .child(
+                            .children(note.map(|n| {
                                 div()
-                                    .flex()
-                                    .justify_between()
                                     .pt(px(6.0))
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.0))
                                     .opacity(0.55)
-                                    .child(
-                                        div()
-                                            .id("preset")
-                                            .child(if strata { "Edit preset" } else { "Edit models.ini" })
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                let s = this.state.borrow();
-                                                let p = if s.kind == Kind::Strata {
-                                                    preset::path(&s.model)
-                                                } else {
-                                                    s.settings.preset_dir.join("models.ini")
-                                                };
-                                                std::process::Command::new("notepad.exe").arg(p).spawn().ok();
-                                            })),
-                                    )
-                                    .child(div().id("settings").child("Settings").on_click(cx.listener(
-                                        |this, _, _, _| {
-                                            this.state.borrow().settings.save();
-                                            std::process::Command::new("notepad.exe")
-                                                .arg(settings::config_path())
-                                                .spawn()
-                                                .ok();
-                                        },
-                                    ))),
-                            ),
+                                    .child(n)
+                            }))
                     ),
             )
     }
@@ -1302,6 +1502,7 @@ fn main() {
             models,
             found: Vec::new(),
             note: None,
+            picked: std::sync::mpsc::channel(),
             settings,
         }));
 
@@ -1331,6 +1532,7 @@ fn main() {
             let (tooltip, color, pose, uneaten, running) = {
                 let mut s = st.borrow_mut();
                 s.server.tick();
+                s.take_picked();
                 let pid = s.server.pid().unwrap_or(0);
                 s.probe.watch(pid);
                 let reading = s.server.reading;
@@ -1350,8 +1552,18 @@ fn main() {
 
             match tray.poll() {
                 Some(tray::Action::Open) => {
-                    let st2 = st.clone();
-                    cx.update(|cx| open_flyout(cx, st2)).ok();
+                    // nothing closes the sheet by itself any more, so the icon is a switch
+                    let open = st.borrow().window;
+                    match open {
+                        Some(w) => {
+                            w.update(cx, |_, window, _| window.remove_window()).ok();
+                            st.borrow_mut().window = None;
+                        }
+                        None => {
+                            let st2 = st.clone();
+                            cx.update(|cx| open_flyout(cx, st2)).ok();
+                        }
+                    }
                 }
                 Some(tray::Action::Start) => st.borrow_mut().start(),
                 Some(tray::Action::Stop) => st.borrow_mut().server.stop(),
@@ -1363,26 +1575,12 @@ fn main() {
                 None => {}
             }
 
-            let (window, opened_at) = {
-                let s = st.borrow();
-                (s.window, s.opened_at)
-            };
+            let window = st.borrow().window;
             if let Some(w) = window {
-                // A flyout goes away when you look elsewhere, like the ones Windows puts
-                // there itself. The grace keeps the opening click from closing it before
-                // it has been drawn.
-                let settled = opened_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
-                let keep = w
-                    .update(cx, |_, window, cx| {
-                        cx.notify();
-                        window.is_window_active()
-                    })
-                    .unwrap_or(false);
-                if !keep && settled {
-                    w.update(cx, |_, window, _| window.remove_window()).ok();
-                    let mut s = st.borrow_mut();
-                    s.window = None;
-                    s.opened_at = None;
+                // The sheet stays until it is put away by hand: losing focus is not a
+                // reason to take a page out from under someone.
+                if w.update(cx, |_, _, cx| cx.notify()).is_err() {
+                    st.borrow_mut().window = None;
                 }
             }
         })

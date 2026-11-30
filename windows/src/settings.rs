@@ -1,6 +1,12 @@
 //! Windows keeps per-user application settings in %APPDATA%, and starts programs at login
 //! from HKCU\...\Run - not from ~/.config and a systemd user unit. Only what the panel
 //! itself needs lives here; everything about a model lives in its preset.
+//!
+//! The file is JSON because half of these are lists: folders to scan, checkouts to look
+//! in, binaries added by hand. An INI would have had to join them with a separator that
+//! is also its comment character, and a list of paths joined into one string is a list
+//! pretending to be a string. The panel writes this file itself; nothing here has to be
+//! edited by hand, so the format answers to the data rather than to a text editor.
 
 use std::path::PathBuf;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
@@ -10,13 +16,14 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "LocalAIServer";
 
 pub struct Settings {
+    /// Where strata-<name>.toml presets are read and written.
     pub preset_dir: PathBuf,
-    /// Where llama.cpp checkouts live, one folder a build.
-    pub llama_dir: PathBuf,
-    /// Binaries the user named by hand; nothing is scanned for outside the folders above.
-    pub forks: Vec<PathBuf>,
+    /// Folders holding llama.cpp checkouts, one folder a build.
+    pub llama_dirs: Vec<PathBuf>,
     /// Folders scanned for .gguf files that no preset names yet.
     pub model_dirs: Vec<PathBuf>,
+    /// Binaries named by hand; nothing is scanned for outside the folders above.
+    pub forks: Vec<PathBuf>,
     pub engine: String,
     pub build: Option<PathBuf>,
     pub port: u16,
@@ -28,10 +35,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            preset_dir: dirs_models(),
-            llama_dir: home().join("someProjects").join("llamacpp"),
-            forks: Vec::new(),
+            preset_dir: home().join("models"),
+            llama_dirs: vec![home().join("someProjects").join("llamacpp")],
             model_dirs: Vec::new(),
+            forks: Vec::new(),
             engine: "strata".into(),
             build: None,
             port: 8080,
@@ -45,34 +52,89 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()))
 }
 
-fn dirs_models() -> PathBuf {
-    // Where the presets live by default: next to the user's models.ini.
-    home().join("models")
+fn base() -> PathBuf {
+    PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("local-ai-server")
 }
 
 pub fn config_path() -> PathBuf {
-    let base = std::env::var("APPDATA").unwrap_or_default();
-    PathBuf::from(base).join("local-ai-server").join("settings.ini")
+    base().join("settings.json")
+}
+
+/// The INI this used to be written as, read once so an existing setup is not lost.
+fn legacy_path() -> PathBuf {
+    base().join("settings.ini")
+}
+
+fn paths(v: &serde_json::Value) -> Vec<PathBuf> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect())
+        .unwrap_or_default()
+}
+
+fn strings(v: &[PathBuf]) -> Vec<String> {
+    v.iter().map(|p| p.display().to_string()).collect()
 }
 
 impl Settings {
     pub fn load() -> Self {
+        match std::fs::read_to_string(config_path()) {
+            Ok(text) => Settings::from_json(&text),
+            Err(_) => {
+                let old = std::fs::read_to_string(legacy_path()).unwrap_or_default();
+                let s = Settings::from_ini(&old);
+                if !old.is_empty() {
+                    s.save(); // carry the old file over once, then forget it
+                }
+                s
+            }
+        }
+    }
+
+    pub fn from_json(text: &str) -> Self {
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(config_path()) else {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
             return s;
+        };
+        if let Some(p) = v["preset_dir"].as_str() {
+            s.preset_dir = PathBuf::from(p);
+        }
+        if v["llama_dirs"].is_array() {
+            s.llama_dirs = paths(&v["llama_dirs"]);
+        }
+        s.model_dirs = paths(&v["model_dirs"]);
+        s.forks = paths(&v["forks"]);
+        if let Some(e) = v["engine"].as_str() {
+            s.engine = e.to_string();
+        }
+        s.build = v["build"].as_str().filter(|b| *b != "auto").map(PathBuf::from);
+        if let Some(p) = v["port"].as_u64() {
+            s.port = p as u16;
+        }
+        s.accent = v["accent"]
+            .as_str()
+            .and_then(|a| u32::from_str_radix(a.trim_start_matches('#'), 16).ok());
+        s.dark = match v["theme"].as_str() {
+            Some("dark") => Some(true),
+            Some("light") => Some(false),
+            _ => None,
+        };
+        s
+    }
+
+    /// The semicolon-joined INI the first versions wrote.
+    pub fn from_ini(text: &str) -> Self {
+        let mut s = Settings::default();
+        let split = |v: &str| -> Vec<PathBuf> {
+            v.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
         };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
             match k {
                 "preset_dir" => s.preset_dir = PathBuf::from(v),
-                "llama_dir" => s.llama_dir = PathBuf::from(v),
-                "model_dirs" => {
-                    s.model_dirs = v.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
-                }
-                "forks" => {
-                    s.forks = v.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
-                }
+                "llama_dir" => s.llama_dirs = vec![PathBuf::from(v)],
+                "model_dirs" => s.model_dirs = split(v),
+                "forks" => s.forks = split(v),
                 "engine" => s.engine = v.to_string(),
                 "build" => s.build = (!v.is_empty() && v != "auto").then(|| PathBuf::from(v)),
                 "port" => s.port = v.parse().unwrap_or(s.port),
@@ -90,37 +152,31 @@ impl Settings {
         s
     }
 
+    pub fn to_json(&self) -> String {
+        let v = serde_json::json!({
+            "preset_dir": self.preset_dir.display().to_string(),
+            "llama_dirs": strings(&self.llama_dirs),
+            "model_dirs": strings(&self.model_dirs),
+            "forks": strings(&self.forks),
+            "engine": self.engine,
+            "build": self.build.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "auto".into()),
+            "port": self.port,
+            "accent": self.accent.map(|a| format!("#{a:06x}")).unwrap_or_else(|| "system".into()),
+            "theme": match self.dark {
+                Some(true) => "dark",
+                Some(false) => "light",
+                None => "system",
+            },
+        });
+        serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
+    }
+
     pub fn save(&self) {
         let p = config_path();
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        let theme = match self.dark {
-            Some(true) => "dark",
-            Some(false) => "light",
-            None => "system",
-        };
-        let accent = self.accent.map(|a| format!("#{a:06x}")).unwrap_or_else(|| "system".into());
-        let join = |v: &Vec<PathBuf>| {
-            v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(";")
-        };
-        // Every key, every time: a save that wrote only some of them would drop the rest.
-        std::fs::write(
-            p,
-            format!(
-                "preset_dir = {}\nllama_dir = {}\nmodel_dirs = {}\nforks = {}\nengine = {}\nbuild = {}\nport = {}\naccent = {}\ntheme = {}\n",
-                self.preset_dir.display(),
-                self.llama_dir.display(),
-                join(&self.model_dirs),
-                join(&self.forks),
-                self.engine,
-                self.build.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "auto".into()),
-                self.port,
-                accent,
-                theme
-            ),
-        )
-        .ok();
+        std::fs::write(p, self.to_json()).ok();
     }
 }
 
@@ -150,36 +206,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_through_the_ini() {
+    fn the_lists_stay_lists_through_a_save_and_a_load() {
         let s = Settings {
             preset_dir: PathBuf::from(r"D:\x"),
+            llama_dirs: vec![PathBuf::from(r"C:\a"), PathBuf::from(r"D:\b")],
+            model_dirs: vec![PathBuf::from(r"D:\models")],
+            forks: vec![PathBuf::from(r"E:\fork\llama-server.exe")],
             port: 9000,
             accent: Some(0x0078d4),
             dark: Some(false),
+            engine: "llamacpp".into(),
+            build: Some(PathBuf::from(r"C:\b\llama-server.exe")),
+        };
+        let back = Settings::from_json(&s.to_json());
+        assert_eq!(back.llama_dirs, s.llama_dirs);
+        assert_eq!(back.model_dirs, s.model_dirs);
+        assert_eq!(back.forks, s.forks);
+        assert_eq!(back.port, 9000);
+        assert_eq!(back.accent, Some(0x0078d4));
+        assert_eq!(back.dark, Some(false));
+        assert_eq!(back.engine, "llamacpp");
+        assert_eq!(back.build, s.build);
+        // a path with a semicolon in it would have broken the old format
+        let odd = Settings {
+            model_dirs: vec![PathBuf::from(r"D:\odd;name")],
             ..Settings::default()
         };
-        let text = format!(
-            "preset_dir = {}\nport = {}\naccent = #{:06x}\ntheme = light\n",
-            s.preset_dir.display(),
-            s.port,
-            s.accent.unwrap()
-        );
-        // parse it back the way load() does
-        let mut got = Settings::default();
-        for line in text.lines() {
-            let (k, v) = line.split_once('=').unwrap();
-            match k.trim() {
-                "preset_dir" => got.preset_dir = PathBuf::from(v.trim()),
-                "port" => got.port = v.trim().parse().unwrap(),
-                "accent" => got.accent = u32::from_str_radix(v.trim().trim_start_matches('#'), 16).ok(),
-                "theme" => got.dark = Some(v.trim() == "dark"),
-                _ => {}
-            }
-        }
-        assert_eq!(got.port, 9000);
-        assert_eq!(got.accent, Some(0x0078d4));
-        assert_eq!(got.dark, Some(false));
-        assert_eq!(got.preset_dir, PathBuf::from(r"D:\x"));
+        assert_eq!(Settings::from_json(&odd.to_json()).model_dirs, odd.model_dirs);
+    }
+
+    #[test]
+    fn the_old_ini_is_read_once_and_its_single_folder_becomes_a_list() {
+        let ini = "preset_dir = C:\\Users\\you\\models\nllama_dir = C:\\checkouts\nmodel_dirs = D:\\models;E:\\more\nforks = \nengine = strata\nbuild = auto\nport = 8080\naccent = system\ntheme = system\n";
+        let s = Settings::from_ini(ini);
+        assert_eq!(s.llama_dirs, vec![PathBuf::from(r"C:\checkouts")]);
+        assert_eq!(s.model_dirs, vec![PathBuf::from(r"D:\models"), PathBuf::from(r"E:\more")]);
+        assert!(s.forks.is_empty());
+        assert_eq!(s.build, None);
+        assert_eq!(s.accent, None);
+        assert_eq!(s.dark, None);
+    }
+
+    #[test]
+    fn a_broken_file_gives_the_defaults_rather_than_nothing() {
+        let s = Settings::from_json("{ not json");
+        assert_eq!(s.port, 8080);
+        assert_eq!(s.engine, "strata");
     }
 
     #[test]
