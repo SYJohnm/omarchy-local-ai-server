@@ -1,0 +1,273 @@
+//! The server process. No systemd here: a child process with CREATE_NO_WINDOW, so nothing
+//! ever flashes a console, and its output is read on a thread into a channel the panel
+//! drains. A server already listening on the port when the panel starts is reported as
+//! adopted rather than fought over, the way the Omarchy widget adopts one.
+
+use std::io::{BufRead, BufReader, Read};
+use std::net::TcpStream;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const LOG_LINES: usize = 400;
+
+#[derive(PartialEq, Clone, Debug)]
+pub enum State {
+    Stopped,
+    Loading,
+    Ready,
+    Calibrating,
+    /// Someone else's server is on the port; we did not start it and will not kill it.
+    Adopted,
+    Failed(String),
+}
+
+enum Event {
+    Line(String),
+    Rate(f32),
+    Prefill(f32),
+    State(State),
+    Exited(i32),
+}
+
+pub struct Server {
+    child: Option<Child>,
+    rx: Receiver<Event>,
+    tx: Sender<Event>,
+    pub state: State,
+    pub rate: f32,
+    pub prefill: f32,
+    pub log: Vec<String>,
+    /// Recent decode rates, for the sparkline.
+    pub history: Vec<f32>,
+}
+
+pub fn exe() -> PathBuf {
+    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    PathBuf::from(local).join(r"Programs\RustingStrata\rustingstrata.exe")
+}
+
+pub fn installed() -> bool {
+    exe().exists()
+}
+
+pub fn port_is_taken(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &([127, 0, 0, 1], port).into(),
+        Duration::from_millis(150),
+    )
+    .is_ok()
+}
+
+impl Server {
+    pub fn new(port: u16) -> Self {
+        let (tx, rx) = channel();
+        let state = if port_is_taken(port) { State::Adopted } else { State::Stopped };
+        Server {
+            child: None,
+            rx,
+            tx,
+            state,
+            rate: 0.0,
+            prefill: 0.0,
+            log: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.child.is_some()
+    }
+
+    pub fn serve(&mut self, preset: &PathBuf, port: u16) {
+        if self.child.is_some() {
+            return;
+        }
+        let args = vec![
+            "serve".to_string(),
+            "--preset".to_string(),
+            preset.display().to_string(),
+            "--addr".to_string(),
+            format!("127.0.0.1:{port}"),
+        ];
+        self.start(args, State::Loading);
+    }
+
+    pub fn calibrate(&mut self, preset: &PathBuf) {
+        if self.child.is_some() {
+            return;
+        }
+        let args = vec![
+            "calibrate".to_string(),
+            "--preset".to_string(),
+            preset.display().to_string(),
+        ];
+        self.start(args, State::Calibrating);
+    }
+
+    fn start(&mut self, args: Vec<String>, state: State) {
+        self.log.clear();
+        self.history.clear();
+        self.rate = 0.0;
+        self.prefill = 0.0;
+        match Command::new(exe())
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            Err(e) => self.state = State::Failed(e.to_string()),
+            Ok(mut child) => {
+                let streams: Vec<Box<dyn Read + Send>> = [
+                    child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+                    child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                for stream in streams {
+                    let tx = self.tx.clone();
+                    thread::spawn(move || {
+                        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                            if let Some(r) = parse_decode(&line) {
+                                tx.send(Event::Rate(r)).ok();
+                            }
+                            if let Some(p) = parse_prefill(&line) {
+                                tx.send(Event::Prefill(p)).ok();
+                            }
+                            if let Some(s) = parse_state(&line) {
+                                tx.send(Event::State(s)).ok();
+                            }
+                            if tx.send(Event::Line(line)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                self.child = Some(child);
+                self.state = state;
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(c) = self.child.as_mut() {
+            c.kill().ok();
+            c.wait().ok();
+        }
+        self.child = None;
+        self.state = State::Stopped;
+        self.rate = 0.0;
+        self.prefill = 0.0;
+    }
+
+    /// Drain what the server said since the last tick. Called on a timer by the panel.
+    pub fn tick(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Event::Rate(r) => {
+                    self.rate = r;
+                    self.history.push(r);
+                    if self.history.len() > 60 {
+                        self.history.remove(0);
+                    }
+                }
+                Event::Prefill(p) => self.prefill = p,
+                Event::State(s) => self.state = s,
+                Event::Exited(_) => {}
+                Event::Line(l) => {
+                    self.log.push(l);
+                    if self.log.len() > LOG_LINES {
+                        self.log.remove(0);
+                    }
+                }
+            }
+        }
+        // A child that died on its own must not leave the panel claiming it is up.
+        if let Some(c) = self.child.as_mut() {
+            if let Ok(Some(status)) = c.try_wait() {
+                self.child = None;
+                self.rate = 0.0;
+                self.state = match (&self.state, status.success()) {
+                    (State::Failed(_), _) => self.state.clone(),
+                    (_, true) => State::Stopped,
+                    (_, false) => State::Failed(
+                        self.log
+                            .iter()
+                            .rev()
+                            .find(|l| l.contains("rror"))
+                            .cloned()
+                            .unwrap_or_else(|| format!("exit {}", status.code().unwrap_or(-1))),
+                    ),
+                };
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// `decode: 21.0 tok/s, 63 tok` and `... decode 19.6 tok/s, prefill 6.6 tok/s`
+pub fn parse_decode(line: &str) -> Option<f32> {
+    number_after(line, "decode")
+}
+
+pub fn parse_prefill(line: &str) -> Option<f32> {
+    number_after(line, "prefill")
+}
+
+fn number_after(line: &str, word: &str) -> Option<f32> {
+    let after = line.split(word).nth(1)?;
+    let num: String = after
+        .trim_start_matches([':', ' '])
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let v: f32 = num.parse().ok()?;
+    // "prefill 518 MB" in the memory plan line is not a rate
+    after.contains("tok/s").then_some(v)
+}
+
+pub fn parse_state(line: &str) -> Option<State> {
+    if line.contains("] loaded ") {
+        Some(State::Ready)
+    } else if line.contains("] loading ") {
+        Some(State::Loading)
+    } else if line.contains("rror:") {
+        Some(State::Failed(line.rsplit("rror:").next()?.trim().to_string()))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_rates_from_the_real_log_lines() {
+        assert_eq!(parse_decode("[12:02:43] decode: 21.0 tok/s, 63 tok"), Some(21.0));
+        let done = "[12:02:45] done: prompt=23 tok -> 126 tok in 6.43 s, decode 19.6 tok/s, prefill 6.6 tok/s, expert hit rate 61.5%";
+        assert_eq!(parse_decode(done), Some(19.6));
+        assert_eq!(parse_prefill(done), Some(6.6));
+        // the load plan mentions prefill in MB: not a rate
+        assert_eq!(parse_prefill("plan: weights 2784 MB (KV 1038 MB, prefill 518 MB)"), None);
+    }
+
+    #[test]
+    fn reads_state_from_the_real_log_lines() {
+        assert_eq!(parse_state("[12:02:20] loaded Qwen3.6-35B"), Some(State::Ready));
+        assert_eq!(parse_state("[11:59:26] loading D:/models/x.gguf"), Some(State::Loading));
+        assert!(matches!(parse_state("E CUDA error: out of memory"), Some(State::Failed(_))));
+        assert_eq!(parse_state("[12:02:19] expert traffic: 11.4 MB"), None);
+    }
+}
