@@ -275,14 +275,6 @@ pub fn create(gguf: &Path, like: Option<&str>) -> String {
     slug
 }
 
-/// A name cut from the end, keeping the start, for places where the first words are
-/// what tell two models apart.
-pub fn head(name: &str, budget: usize) -> String {
-    if name.chars().count() <= budget {
-        return name.to_string();
-    }
-    format!("{}…", name.chars().take(budget - 1).collect::<String>())
-}
 
 /// A name too long for its row keeps both ends and loses the middle, which is what
 /// Windows itself does with a path: the start says which model, the end which quant.

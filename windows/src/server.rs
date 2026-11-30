@@ -6,7 +6,6 @@
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use crate::engine::{self, Build, Kind};
@@ -100,15 +99,6 @@ pub struct Server {
     /// Where this server listens and what its saved prompt is called, when it keeps one.
     cache: Option<(u16, String)>,
     restored: bool,
-}
-
-pub fn exe() -> PathBuf {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    PathBuf::from(local).join(r"Programs\RustingStrata\rustingstrata.exe")
-}
-
-pub fn installed() -> bool {
-    exe().exists()
 }
 
 pub fn port_is_taken(port: u16) -> bool {

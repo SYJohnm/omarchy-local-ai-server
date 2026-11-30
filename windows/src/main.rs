@@ -349,6 +349,9 @@ pub struct Sheet {
     editing: Option<Editing>,
     /// Whose output the Log page is showing.
     log_decision: bool,
+    log_scroll: gpui::ScrollHandle,
+    /// How many lines were on the page last time, to know when to follow them down.
+    log_seen: usize,
 }
 
 impl Sheet {
@@ -364,6 +367,8 @@ impl Sheet {
             open_groups: std::collections::HashSet::new(),
             editing: None,
             log_decision: false,
+            log_scroll: gpui::ScrollHandle::new(),
+            log_seen: 0,
         }
     }
 
@@ -1236,7 +1241,7 @@ impl Sheet {
     /// The panel's own settings, so none of them needs the file opened.
     /// What the server said, newest last. The panel keeps the last few hundred lines of
     /// each, which is what makes a failed load readable after the fact.
-    fn log_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn log_page(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.theme;
         let (lines, has_decision) = {
             let s = self.state.borrow();
@@ -1259,10 +1264,16 @@ impl Sheet {
                 .child("nothing yet: the log starts when the server does")
                 .into_any_element()
         } else {
+            // a log is read at its end: follow it down while new lines arrive
+            if lines.len() != self.log_seen {
+                self.log_seen = lines.len();
+                self.log_scroll.scroll_to_bottom();
+            }
             div()
                 .id("log")
                 .size_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.log_scroll)
                 .flex()
                 .flex_col()
                 .text_size(px(10.0))
@@ -1934,8 +1945,15 @@ fn main() {
                     Some(p) => format!("reading {}% · {:.0} tok/s", (p * 100.0).round(), s.server.prefill),
                     None => Sheet::status_text(&s.server.state, s.server.rate),
                 };
+                // the decision model is named too when it is up: it is the other half
+                // of what the tray is watching
+                let line = match s.decision.running() {
+                    true => format!("{} · {}
++ decision: {}", s.model, detail, s.settings.sysone_port),
+                    false => format!("{} · {}", s.model, detail),
+                };
                 (
-                    format!("{} · {}", s.model, detail),
+                    line,
                     tray::color_for(&s.server.state),
                     tray::pose_for(&s.server.state, s.server.rate, reading),
                     1.0 - reading.unwrap_or(0.0),

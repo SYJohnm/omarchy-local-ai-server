@@ -6,15 +6,9 @@ use winreg::RegKey;
 
 #[derive(Clone, Copy)]
 pub struct Theme {
-    pub dark: bool,
     pub accent: u32,
-    pub accent_dim: u32,
     pub bg: u32,
-    pub panel: u32,
-    pub border: u32,
     pub text: u32,
-    pub muted: u32,
-    pub ok: u32,
     pub warn: u32,
 }
 
@@ -52,15 +46,9 @@ impl Theme {
         let dark = force_dark.unwrap_or(!apps_use_light_theme());
         let accent = accent_override.unwrap_or(if dark { ramp[2] } else { ramp[4] });
         Theme {
-            dark,
             accent,
-            accent_dim: if dark { ramp[4] } else { ramp[2] },
             bg: if dark { 0x11_1316 } else { 0xf7_f7f8 },
-            panel: if dark { 0x1a_1d21 } else { 0xff_ffff },
-            border: if dark { 0x2a_2f36 } else { 0xd8_dade },
             text: if dark { 0xe6_e8ea } else { 0x1a_1d21 },
-            muted: if dark { 0x8a_9199 } else { 0x6b_7280 },
-            ok: if dark { 0x4a_d07a } else { 0x1a_7f3c },
             warn: 0xe0_9d53,
         }
     }
