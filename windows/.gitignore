@@ -1,1 +1,3 @@
 target/
+# cubins strata laisse derriere lui quand il tourne depuis ce dossier
+.cache/

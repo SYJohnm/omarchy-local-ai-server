@@ -183,14 +183,25 @@ pub fn parse_ollama_list(text: &str) -> Vec<String> {
 
 /// The arguments that start `model` on `build`, listening on `port`.
 pub fn args(build: &Build, model: &str, port: u16, settings: &Settings) -> Vec<String> {
-    // Both servers keep a slot's prompt in a folder and read it back on request; the
-    // flag is what turns their /slots endpoints on at all.
-    let slots: Vec<String> = if settings.prompt_cache {
+    // Keeping a prompt across a restart, each engine its own way. Strata writes every
+    // conversation's prefix to one file as it goes, so there is nothing to save or
+    // restore from here; llama.cpp only answers the /slots endpoints, and the panel has
+    // to call them around a stop.
+    let cache: Vec<String> = if settings.prompt_cache {
         std::fs::create_dir_all(crate::settings::slots_dir()).ok();
-        vec![
-            "--slot-save-path".into(),
-            crate::settings::slots_dir().display().to_string(),
-        ]
+        match build.kind {
+            Kind::Strata => vec![
+                "--prompt-cache".into(),
+                crate::settings::slots_dir()
+                    .join(crate::server::warm_start_file(model))
+                    .display()
+                    .to_string(),
+            ],
+            _ => vec![
+                "--slot-save-path".into(),
+                crate::settings::slots_dir().display().to_string(),
+            ],
+        }
     } else {
         Vec::new()
     };
@@ -203,7 +214,7 @@ pub fn args(build: &Build, model: &str, port: u16, settings: &Settings) -> Vec<S
                 "--addr".into(),
                 format!("127.0.0.1:{port}"),
             ],
-            slots,
+            cache,
         ]
         .concat(),
         // Not --models-preset: that only works in router mode, and the child the router
@@ -219,7 +230,7 @@ pub fn args(build: &Build, model: &str, port: u16, settings: &Settings) -> Vec<S
                 "--port".into(),
                 port.to_string(),
             ]);
-            v.extend(slots);
+            v.extend(cache);
             v
         }
         // ollama loads a model when a request names one; serve is all it takes.
@@ -359,6 +370,30 @@ mod tests {
             .into_owned();
         assert_eq!(name, "beellama");
         assert!(b.is_none() || b.unwrap().name == "beellama");
+    }
+
+    #[test]
+    fn each_engine_keeps_its_prompt_the_way_it_can() {
+        let of = |kind| Build { kind, path: "x".into(), name: "b".into() };
+        let mut s = Settings::default();
+
+        // strata writes its own file and is never asked to save a slot
+        let a = args(&of(Kind::Strata), "qwen36", 8080, &s);
+        assert!(a.iter().any(|f| f == "--prompt-cache"), "{a:?}");
+        assert!(!a.iter().any(|f| f == "--slot-save-path"), "{a:?}");
+        assert!(a.iter().any(|f| f.ends_with("qwen36.strata")), "{a:?}");
+
+        // llama.cpp only has the /slots endpoints, which need the folder
+        let l = args(&of(Kind::LlamaCpp), "qwen36", 8080, &s);
+        assert!(l.iter().any(|f| f == "--slot-save-path"), "{l:?}");
+        assert!(!l.iter().any(|f| f == "--prompt-cache"), "{l:?}");
+
+        // and off is off for both
+        s.prompt_cache = false;
+        for kind in [Kind::Strata, Kind::LlamaCpp] {
+            let v = args(&of(kind), "qwen36", 8080, &s);
+            assert!(!v.iter().any(|f| f == "--prompt-cache" || f == "--slot-save-path"), "{v:?}");
+        }
     }
 
     #[test]

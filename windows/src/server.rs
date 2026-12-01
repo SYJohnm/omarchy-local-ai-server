@@ -164,7 +164,10 @@ impl Server {
         }
         let args = engine::args(build, model, port, settings);
         let env = engine::env(build, port);
-        self.cache = settings.prompt_cache.then(|| (port, cache_file(model)));
+        // Only llama.cpp needs the panel to move its prompt around a restart; strata
+        // was given --prompt-cache and does it itself.
+        self.cache = (settings.prompt_cache && build.kind == Kind::LlamaCpp)
+            .then(|| (port, cache_file(model)));
         self.restored = false;
         self.start(build, args, env, State::Loading);
     }
@@ -600,14 +603,25 @@ pub fn terminate(pid: u32) -> bool {
     }
 }
 
-/// A slot's saved prompt is named after the model, because a server only reads back a
-/// file written by the same model and the same cache type.
-pub fn cache_file(model: &str) -> String {
+/// A saved prompt is named after the model, because a server only reads back a file
+/// written by the same model and the same cache type.
+fn cache_name(model: &str, ext: &str) -> String {
     let safe: String = model
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
         .collect();
-    format!("{safe}.bin")
+    format!("{safe}.{ext}")
+}
+
+/// llama.cpp's slot file, which the panel writes before a stop and reads after a load.
+pub fn cache_file(model: &str) -> String {
+    cache_name(model, "bin")
+}
+
+/// Strata's own file: `--prompt-cache` keeps every conversation's prefix in it as the
+/// server runs, so the panel neither saves nor restores it.
+pub fn warm_start_file(model: &str) -> String {
+    cache_name(model, "strata")
 }
 
 /// One bare HTTP POST with a JSON body, for the two slot calls.

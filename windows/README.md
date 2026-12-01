@@ -119,10 +119,19 @@ Its own servers cannot be left behind: each one runs in a job object with
 
 ## Prompt cache
 
-With `prompt cache` on, both servers are given a `--slot-save-path`. The panel writes
-slot 0 out before it stops a server and reads it back once the next one has loaded, so
-a conversation is not read again from scratch after a restart. The file is only read
-back by the same model and the same cache type.
+With `prompt cache` on, a conversation is not read again from scratch after a restart.
+Each engine gets the mechanism it has, because they are not the same mechanism:
+
+- **RustingStrata** is given `--prompt-cache <file>`, its own Warm Start cache. It keeps
+  every conversation's prefix in that one file as the server runs, so the panel has
+  nothing to save and nothing to restore - and nothing to lose if the server goes down
+  without being asked.
+- **llama.cpp** is given `--slot-save-path <dir>`, which only turns its `/slots`
+  endpoints on. The panel writes slot 0 out before it stops the server and reads it back
+  once the next one has loaded. One slot, so one conversation.
+
+Both files are named after the model, because a server only reads back what the same
+model and the same cache type wrote.
 
 ## Build
 
