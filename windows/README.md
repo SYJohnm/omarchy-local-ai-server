@@ -36,7 +36,9 @@ belongs to the icon rather than to itself. Six pages, which read before they edi
   came from with counts. Picking one writes it a preset.
 - **Tuning** - the knobs. For RustingStrata its preset; for llama.cpp the model's own
   section of `models.ini`, with the `[*]` block shown below, dimmed, because changing
-  one of those changes every model.
+  one of those changes every model. The last row is `lora`, which is there even when the
+  file has no such key, because a row that appeared only once set would mean opening
+  `models.ini` to set it.
 - **Decision** - the System One model: its own build, its own layers, its own port.
 - **Settings** - the panel's own, folder lists included.
 - **Log** - what the server said, chat or decision, errors in the warning colour.
@@ -105,6 +107,22 @@ presets point; naming one takes over.
 The presets are the same files `rustingstrata serve --preset` reads and
 `rustingstrata calibrate --preset` writes, so the panel and the command line cannot
 drift apart: calibrate from either and both see the result.
+
+## LoRA adapters
+
+An adapter is a few dozen megabytes that change a model's behaviour at load, without
+requantising it or downloading another file - the way
+[harness-hub](https://huggingface.co/harness-hub) publishes adapters trained inside a
+harness. The `lora` row on the Tuning page picks one, writes it into the model's section
+of `models.ini`, and restarts the server; emptying the row takes it off again.
+
+**It reaches llama.cpp only.** RustingStrata's `--lora` is documented and accepted, but on
+its own forward paths - the ones it has for Inkling 2, GLM, DeepSeek and the others - it
+is ignored without a word. Measured here on `Inkling-2-Mini-IQ4_NL` with the pi adapter:
+four greedy runs, `--fixed-experts`, byte-identical output with and against without.
+llama.cpp applies the same adapter on the same file - the first token's five candidates
+all move, and the fifth changes identity - and also says nothing about it at any
+verbosity. So neither engine's log tells you whether an adapter took; the output does.
 
 ## Servers the panel did not start
 

@@ -90,6 +90,9 @@ pub enum Pick {
     Fork,
     /// The decision model's own GGUF, picked as a file.
     SysoneModel,
+    /// A LoRA adapter for the chat model, picked as a file. It goes into the model's own
+    /// section of models.ini as `lora`, which llama.cpp takes as `--lora`.
+    Lora,
 }
 
 pub struct AppState {
@@ -182,6 +185,7 @@ impl AppState {
                 .as_ref()
                 .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
                 .or_else(|| self.model_dirs().first().cloned()),
+            Pick::Lora => self.model_dirs().first().cloned(),
         };
         std::thread::spawn(move || {
             let mut d = rfd::FileDialog::new();
@@ -192,6 +196,11 @@ impl AppState {
             let got = match what {
                 Pick::SysoneModel => d
                     .set_title("Pick a decision model")
+                    .add_filter("gguf", &["gguf"])
+                    .pick_file()
+                    .map(|p| vec![p]),
+                Pick::Lora => d
+                    .set_title("Pick a LoRA adapter")
                     .add_filter("gguf", &["gguf"])
                     .pick_file()
                     .map(|p| vec![p]),
@@ -219,11 +228,21 @@ impl AppState {
                 self.say("decision model set");
                 continue;
             }
+            if what == Pick::Lora {
+                if let Some(path) = got.into_iter().next() {
+                    let ini = self.settings.preset_dir.join("models.ini");
+                    let model = self.model.clone();
+                    engine::set_ini(&ini, &model, "lora", &path.display().to_string());
+                    self.say("adapter set");
+                    self.restart_if_running();
+                }
+                continue;
+            }
             let list = match what {
                 Pick::LlamaDir => &mut self.settings.llama_dirs,
                 Pick::Fork => &mut self.settings.forks,
-                // SysoneModel was taken above; it is one file, not a list
-                Pick::ModelDir | Pick::SysoneModel => &mut self.settings.model_dirs,
+                // SysoneModel and Lora were taken above: each is one file, not a list
+                Pick::ModelDir | Pick::SysoneModel | Pick::Lora => &mut self.settings.model_dirs,
             };
             let before = list.len();
             for path in got {
@@ -1497,6 +1516,7 @@ impl Sheet {
             }
             Kind::LlamaCpp => {
                 let (own, shared) = engine::ini_entries(&dir.join("models.ini"), &model);
+                let has_lora = own.iter().any(|(k, _)| k == "lora");
                 let mut col = div().flex().flex_col();
                 for (k, v) in own {
                     if k == "model" || k == "mmproj" {
@@ -1505,6 +1525,43 @@ impl Sheet {
                     }
                     let id: &'static str = Box::leak(format!("ini-{k}").into_boxed_str());
                     col = col.child(self.edit_row(id, k.clone(), v, Field::Ini(k), cx));
+                }
+                // An adapter is a row even when the key is not in the file yet: one that
+                // appeared only once set would mean opening models.ini to set it. Once
+                // it is there it is an ordinary row, so a path can also be typed, and
+                // emptying it takes the adapter off.
+                if !has_lora {
+                    let t = self.theme;
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().h(px(1.0)).bg(rgb(t.rule())))
+                            .child(
+                                div()
+                                    .id("ini-lora-none")
+                                    .flex()
+                                    .justify_between()
+                                    .gap_3()
+                                    .py(px(2.0))
+                                    .px(px(4.0))
+                                    .rounded(px(6.0))
+                                    .text_size(px(12.0))
+                                    .hover(|s| s.bg(rgb(theme::tint(t.bg, t.text, 0.04))))
+                                    .when_some(help::for_key("lora"), |d, text| {
+                                        d.tooltip(move |_, cx| {
+                                            cx.new(|_| Tip { text: text.into(), theme: t }).into()
+                                        })
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.borrow_mut().browse(Pick::Lora);
+                                        cx.notify();
+                                    }))
+                                    .child(div().opacity(0.85).child("lora"))
+                                    .child(div().opacity(0.5).child("none")),
+                            ),
+                    );
                 }
                 // The [*] block is every model's: editing one of these here would change
                 // them all, so they are shown as what they are and left alone.

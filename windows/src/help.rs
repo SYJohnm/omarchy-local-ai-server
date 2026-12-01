@@ -20,6 +20,7 @@ pub fn for_key(key: &str) -> Option<&'static str> {
         "parallel" => "Requests served at once. Each slot takes its own share of the context.",
         "jinja" => "Use the model's own chat template from the GGUF rather than a built-in one.",
         "no-repack" => "Leave the weights in the layout the file has, rather than repacking them for this CPU at load.",
+        "lora" => "A LoRA adapter applied at load, without requantising the model. It must be made for this exact base, and llama.cpp says nothing either way: a mismatched one simply does nothing.",
 
         // --- RustingStrata's preset ---
         "ctx" => "Context length in tokens, which is also the size of the KV cache. 100k of q8 cache is about a gigabyte.",

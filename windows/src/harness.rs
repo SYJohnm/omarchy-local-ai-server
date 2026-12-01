@@ -52,12 +52,52 @@ pub fn apply(h: &Harness, t: &Target) -> Result<String, String> {
     if text.is_empty() && h.id != "pi" {
         return Err(format!("{} is not installed", h.label));
     }
-    let (out, note) = write(h.id, &text, t)?;
+    let (out, mut note) = write(h.id, &text, t)?;
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(&p, out).map_err(|e| e.to_string())?;
+    std::fs::write(&p, &out).map_err(|e| e.to_string())?;
+    // pi keeps a second file whose keys name the provider we may just have renamed.
+    if h.id == "pi" {
+        let s = p.with_file_name("settings.json");
+        let was = std::fs::read_to_string(&s).unwrap_or_default();
+        if let Some(fixed) = pi_follow_rename(&out, &was, t) {
+            if std::fs::write(&s, fixed).is_ok() {
+                note.push_str(", thinking level kept");
+            }
+        }
+    }
     Ok(note)
+}
+
+/// pi keys its per-model settings by `provider/model`, so renaming a provider orphans
+/// them: a thinking level someone turned off comes back on under the new name. The
+/// setting belongs to the model and not to the engine serving it, so it follows the
+/// provider that now holds this server. `None` when there is nothing to move.
+pub fn pi_follow_rename(models_json: &str, settings_json: &str, t: &Target) -> Option<String> {
+    let models: serde_json::Value = serde_json::from_str(models_json).ok()?;
+    let provider = models["providers"]
+        .as_object()?
+        .iter()
+        .find(|(_, v)| same_url(v["baseUrl"].as_str().unwrap_or(""), &t.base_url))
+        .map(|(k, _)| k.clone())?;
+
+    let mut settings: serde_json::Value = serde_json::from_str(settings_json).ok()?;
+    let levels = settings.get("modelThinkingLevels")?.as_object()?.clone();
+    let want = format!("{provider}/{}", t.model);
+    let mine: Vec<&String> = levels.keys().filter(|k| k.ends_with(&format!("/{}", t.model))).collect();
+    if mine.is_empty() || (mine.len() == 1 && *mine[0] == want) {
+        return None;
+    }
+    // The one already under the right name wins; otherwise whatever another engine left.
+    let level = levels.get(&want).or_else(|| levels.get(mine[0]))?.clone();
+    let kept: serde_json::Map<String, serde_json::Value> = levels
+        .into_iter()
+        .filter(|(k, _)| !k.ends_with(&format!("/{}", t.model)))
+        .chain([(want, level)])
+        .collect();
+    settings["modelThinkingLevels"] = serde_json::Value::Object(kept);
+    Some(serde_json::to_string_pretty(&settings).ok()? + "\n")
 }
 
 pub fn write(id: &str, text: &str, t: &Target) -> Result<(String, String), String> {
@@ -245,6 +285,28 @@ mod tests {
             label: "RustingStrata (local)".into(),
             engine: "rustingstrata".into(),
         }
+    }
+
+    #[test]
+    fn a_thinking_level_follows_the_model_when_the_provider_is_renamed() {
+        let models = r#"{"providers":{"rustingstrata":{"baseUrl":"http://127.0.0.1:8080/v1"}}}"#;
+        let settings = r#"{"steeringMode":"all","modelThinkingLevels":{
+            "llamacpp/Qwen3.6-35B-A3B-Uncensored":"off","openai/gpt-x":"high"}}"#;
+
+        let out = pi_follow_rename(models, settings, &target()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let levels = &v["modelThinkingLevels"];
+        assert_eq!(levels["rustingstrata/Qwen3.6-35B-A3B-Uncensored"], "off");
+        // the orphan is gone, another model's setting is untouched, the rest of the file too
+        assert!(levels.get("llamacpp/Qwen3.6-35B-A3B-Uncensored").is_none());
+        assert_eq!(levels["openai/gpt-x"], "high");
+        assert_eq!(v["steeringMode"], "all");
+
+        // nothing to do once it is right, and nothing to do with no setting at all
+        assert!(pi_follow_rename(models, &out, &target()).is_none());
+        assert!(pi_follow_rename(models, r#"{"modelThinkingLevels":{}}"#, &target()).is_none());
+        assert!(pi_follow_rename(models, "{}", &target()).is_none());
+        assert!(pi_follow_rename(models, "", &target()).is_none());
     }
 
     #[test]

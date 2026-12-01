@@ -373,6 +373,25 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_value_takes_the_key_out_rather_than_writing_a_bare_flag() {
+        let ini = "[*]\nctx-size=8192\n\n[Qwen]\nmodel=a.gguf\nlora=/x/adapter.gguf\n";
+        // set, then unset
+        let off = set_ini_in(ini, "Qwen", "lora", "");
+        assert!(!off.contains("lora"), "{off}");
+        assert!(off.contains("model=a.gguf") && off.contains("ctx-size=8192"), "{off}");
+        // unsetting a key that is not there writes nothing at all
+        assert_eq!(set_ini_in(&off, "Qwen", "lora", ""), off);
+        // and setting it again puts it back in the model's own section
+        let on = set_ini_in(&off, "Qwen", "lora", "/x/b.gguf");
+        assert!(on.contains("lora=/x/b.gguf"), "{on}");
+        let (own, _) = (
+            on.split("[Qwen]").nth(1).unwrap().contains("lora="),
+            on.split("[Qwen]").next().unwrap().contains("lora="),
+        );
+        assert!(own, "the key landed outside the model's section: {on}");
+    }
+
+    #[test]
     fn each_engine_keeps_its_prompt_the_way_it_can() {
         let of = |kind| Build { kind, path: "x".into(), name: "b".into() };
         let mut s = Settings::default();
@@ -487,7 +506,7 @@ model=D:/b.gguf"));
         assert!(added.contains("[Other]"));
     }
 
-
+    #[test]
     fn reads_llama_cpp_timings_and_tells_the_two_apart() {
         let pp = "prompt eval time =     123.45 ms /    23 tokens (    5.37 ms per token,   186.30 tokens per second)";
         let tg = "       eval time =    1234.50 ms /   128 runs   (    9.65 ms per token,   103.69 tokens per second)";
@@ -589,7 +608,11 @@ pub fn set_ini_in(text: &str, model: &str, key: &str, value: &str) -> String {
         if section == model && !done && !t.starts_with('#') {
             if let Some((k, _)) = t.split_once('=') {
                 if k.trim() == key {
-                    out.push(format!("{key}={value}"));
+                    // an empty value is no key at all: `--lora` with nothing after it
+                    // would be a flag the server cannot take
+                    if !value.is_empty() {
+                        out.push(format!("{key}={value}"));
+                    }
                     done = true;
                     continue;
                 }
@@ -597,7 +620,7 @@ pub fn set_ini_in(text: &str, model: &str, key: &str, value: &str) -> String {
         }
         out.push(line.to_string());
     }
-    if !done {
+    if !done && !value.is_empty() {
         let at = end_of_section.unwrap_or(out.len());
         // keep the blank line that separates sections below the new key
         let at = (0..at).rev().find(|i| !out[*i].trim().is_empty()).map_or(at, |i| i + 1);
