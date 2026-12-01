@@ -373,6 +373,30 @@ mod tests {
     }
 
     #[test]
+    fn an_adapter_in_the_file_reaches_the_server_as_a_flag() {
+        // the whole chain the panel relies on: the row writes the key, ini_args turns it
+        // into the flag llama.cpp takes
+        let dir = std::env::temp_dir().join(format!("lais-lora-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("models.ini");
+        std::fs::write(&p, "[*]\nctx-size=8192\n\n[Ink]\nmodel=m.gguf\n").unwrap();
+
+        let before = ini_args(&p, "Ink");
+        assert!(!before.iter().any(|f| f == "--lora"), "{before:?}");
+
+        std::fs::write(&p, set_ini_in(&std::fs::read_to_string(&p).unwrap(), "Ink", "lora", r"C:\a\b.gguf")).unwrap();
+        let after = ini_args(&p, "Ink");
+        let at = after.iter().position(|f| f == "--lora").expect("no --lora");
+        assert_eq!(after[at + 1], r"C:\a\b.gguf");
+
+        // and taking it off leaves no trace, not an empty flag
+        std::fs::write(&p, set_ini_in(&std::fs::read_to_string(&p).unwrap(), "Ink", "lora", "")).unwrap();
+        let off = ini_args(&p, "Ink");
+        assert!(!off.iter().any(|f| f == "--lora" || f.is_empty()), "{off:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn an_empty_value_takes_the_key_out_rather_than_writing_a_bare_flag() {
         let ini = "[*]\nctx-size=8192\n\n[Qwen]\nmodel=a.gguf\nlora=/x/adapter.gguf\n";
         // set, then unset
