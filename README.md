@@ -19,6 +19,8 @@ beside the llama. Click opens the panel, right-click hides or shows the rate,
 and hovering opens a card with a line a server: model, engine, both rates and a
 graph of recent generation that gives the rate under the pointer.
 
+<img src="docs/screenshots/card.png" width="326" alt="The card under the bar: three servers, their gauges and the graph of recent generation">
+
 ollama embeds llama.cpp, so both backends log the same timing lines and one
 parser handles both. ollama resolves the rates per completed request rather
 than live, and exposes no prompt-progress sweep, so the widget reads the same
@@ -119,6 +121,8 @@ no network, no environment, read-only system paths, its own PID namespace, and
 nothing of `$HOME` but the build's own directory. So a build is safe to *look*
 at before you know anything about it, which is the point: you cannot judge a
 fork you cannot see.
+
+<img src="docs/screenshots/builds.png" width="382" alt="Settings, Builds: each build with its commit, its verdict and a trust button">
 
 **Trusting a build is a separate step, and it is the one the sandbox cannot do
 for you.** A trusted build runs as your server for real — your files, your
