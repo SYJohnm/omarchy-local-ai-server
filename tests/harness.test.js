@@ -46,3 +46,41 @@ test("dsh: the llamacpp entry of the patch layer, comments and other entries unt
 test("a server that names no model is not written anywhere", () => {
   assert.ok(Harness.write("pi", "{}", { baseUrl: "http://h/v1", model: "" }).error)
 })
+
+const small = { baseUrl: "http://127.0.0.1:8082/v1", port: 8082, model: "lfm3-sub", ctx: 16384, label: "llama.cpp" }
+
+test("omp: the provider is created, then replaced in place beside the others", () => {
+  const first = Harness.write("omp", "", small)
+  assert.match(first.text, /^providers:\n  local-8082:\n    baseUrl: http:\/\/127\.0\.0\.1:8082\/v1\n/)
+  assert.match(first.text, /contextWindow: 16384/)
+
+  const before = "providers:\n  other:\n    baseUrl: x\n  local-8082:\n    baseUrl: old\n    models:\n      - id: a\nfoo: 1\n"
+  const out = Harness.write("omp", before, small).text
+  assert.ok(!out.includes("baseUrl: old"), "the old entry was left beside the new one")
+  assert.ok(out.includes("  other:\n    baseUrl: x\nfoo: 1\n"), "another provider or key was lost")
+  assert.equal(Harness.write("omp", out, small).text, out, "writing twice changed the file")
+})
+
+test("OpenCode and crush: a provider is added and the rest of the file is kept", () => {
+  const before = JSON.stringify({ theme: "system", plugins: ["p"], providers: { mine: { name: "kept" } } })
+  for (const id of ["opencode", "crush"]) {
+    const data = JSON.parse(Harness.write(id, before, small).text)
+    assert.equal(data.theme, "system")
+    assert.deepEqual(data.plugins, ["p"])
+    assert.equal(data.providers.mine.name, "kept")
+    assert.ok(data.providers["local-8082"], id + " has no provider for the server")
+  }
+  const oc = JSON.parse(Harness.write("opencode", "", small).text).providers["local-8082"]
+  assert.equal(oc.settings.baseURL, small.baseUrl)
+  assert.equal(oc.models["lfm3-sub"].limit.context, 16384)
+  // A file with comments is not rewritten blind: its comments would be lost.
+  assert.ok(Harness.write("opencode", "{ // mine\n}", small).error)
+})
+
+test("a harness with no file is created only where that is safe", () => {
+  assert.equal(Harness.write("hermes", "", small).error, "not found")
+  assert.equal(Harness.write("dsh", "", small).error, "not found")
+  // Every listed harness has a command and a file for the install probe.
+  for (const h of Harness.LIST) assert.ok(h.bin && h.path, h.id)
+  assert.ok(Harness.probeScript().includes("command -v omp"))
+})

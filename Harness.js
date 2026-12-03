@@ -8,12 +8,103 @@
 // tested under Node. Only what describes the server is changed: keys, other
 // providers, comments and everything else in the file stay as they were.
 
-// `path` is under the home directory.
+// `path` is under the home directory; `bin` is the command that says the
+// harness is installed when it has no file yet. `create` marks a file this
+// module can start from nothing; the others need the harness's own first run.
 var LIST = [
-  { id: "pi",     label: "pi",     path: ".pi/agent/models.json" },
-  { id: "hermes", label: "Hermes", path: ".hermes/config.yaml" },
-  { id: "dsh",    label: "dsh",    path: ".dsh/profiles/tui/cordis.patch.yml" }
+  { id: "pi",       label: "pi",       bin: "pi",       path: ".pi/agent/models.json", create: true },
+  { id: "omp",      label: "omp",      bin: "omp",      path: ".omp/agent/models.yml", create: true },
+  { id: "opencode", label: "OpenCode", bin: "opencode", path: ".config/opencode/opencode.json", create: true },
+  { id: "crush",    label: "crush",    bin: "crush",    path: ".config/crush/crush.json", create: true },
+  { id: "hermes",   label: "Hermes",   bin: "hermes",   path: ".hermes/config.yaml" },
+  { id: "dsh",      label: "dsh",      bin: "dsh",      path: ".dsh/profiles/tui/cordis.patch.yml" }
 ]
+
+// One line per installed harness: its command is on the PATH or its file is there.
+function probeScript() {
+  return LIST.map(function(h) {
+    return '{ command -v ' + h.bin + ' >/dev/null 2>&1 || [ -e "$HOME/' + h.path + '" ]; } && echo ' + h.id
+  }).join("; ") + "; true"
+}
+
+function contextOf(s) { return Number(s.ctx) > 0 ? Number(s.ctx) : 8192 }
+function outputOf(s) { return Math.min(8192, contextOf(s)) }
+
+// A JSON config with this server under `providers["local-<port>"]`.
+function writeJsonProvider(text, s, file, entry) {
+  var data
+  try { data = String(text || "").trim() === "" ? {} : JSON.parse(text) } catch (e) { return { error: file + " is not plain JSON" } }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return { error: file + " is not a JSON object" }
+  if (!data.providers || typeof data.providers !== "object") data.providers = {}
+  var key = "local-" + s.port
+  data.providers[key] = entry
+  return { text: JSON.stringify(data, null, 2) + "\n", note: "provider " + key }
+}
+
+// OpenCode 2: an OpenAI-compatible provider with its one model.
+function writeOpencode(text, s) {
+  var models = {}
+  models[s.model] = {
+    name: s.model, type: "chat",
+    capabilities: { tools: true, input: ["text"], output: ["text"] },
+    limit: { context: contextOf(s), input: Math.max(1024, contextOf(s) - outputOf(s)), output: outputOf(s) }
+  }
+  return writeJsonProvider(text, s, "opencode.json", {
+    "package": "@opencode/ai/providers/openai-compatible",
+    name: (s.label || "Local server") + " :" + s.port,
+    settings: { baseURL: s.baseUrl, apiKey: "local" },
+    models: models
+  })
+}
+
+// crush asks the server for its models itself.
+function writeCrush(text, s) {
+  return writeJsonProvider(text, s, "crush.json", {
+    name: (s.label || "Local server") + " :" + s.port,
+    base_url: s.baseUrl, type: "completions", api_key: "local", discover_models: true
+  })
+}
+
+// Takes out the block that starts at the line matching `head` and runs until
+// `ends` says a line belongs to something else. Returns where it was, or -1.
+function dropBlock(lines, head, ends) {
+  for (var i = 0; i < lines.length; i++) {
+    if (!head.test(lines[i])) continue
+    var j = i + 1
+    while (j < lines.length && !ends(lines[j])) j++
+    lines.splice(i, j - i)
+    return i
+  }
+  return -1
+}
+
+// omp: models.yml, the provider "local-<port>" under `providers:`.
+function writeOmp(text, s) {
+  var lines = String(text || "").replace(/\n+$/, "").split("\n")
+  if (lines.length === 1 && lines[0] === "") lines = []
+  var key = "local-" + s.port
+  dropBlock(lines, new RegExp("^  " + key + ":\\s*$"), function(l) { return /^ {0,2}\S/.test(l) })
+  var top = -1
+  for (var i = 0; i < lines.length; i++) if (/^providers:\s*$/.test(lines[i])) { top = i; break }
+  if (top === -1) { lines.push("providers:"); top = lines.length - 1 }
+  var name = JSON.stringify(s.model)
+  lines.splice(top + 1, 0,
+    "  " + key + ":",
+    "    baseUrl: " + s.baseUrl,
+    "    api: openai-completions",
+    "    auth: none",
+    "    compat:",
+    "      supportsDeveloperRole: false",
+    "    models:",
+    "      - id: " + name,
+    "        name: " + name,
+    "        reasoning: false",
+    "        input: [text]",
+    "        contextWindow: " + contextOf(s),
+    "        maxTokens: " + outputOf(s),
+    "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}")
+  return { text: lines.join("\n") + "\n", note: "provider " + key }
+}
 
 function get(id) {
   for (var i = 0; i < LIST.length; i++) if (LIST[i].id === id) return LIST[i]
@@ -93,7 +184,7 @@ function writeDsh(text, s) {
 /**
  * The harness's file with this server written into it.
  *
- * @param {string} id      "pi", "hermes" or "dsh"
+ * @param {string} id      one of LIST's ids
  * @param {string} text    the file as it is now ("" when it does not exist)
  * @param {object} server  { baseUrl, port, model, ctx, label }
  * @returns {{text: string, note: string}|{error: string}}
@@ -102,7 +193,10 @@ function write(id, text, server) {
   var s = server || {}
   if (!s.baseUrl || !s.model) return { error: "the server did not say which model it serves" }
   if (id === "pi") return writePi(text, s)
-  // A missing file is a harness that is not installed: nothing to create.
+  if (id === "omp") return writeOmp(text, s)
+  if (id === "opencode") return writeOpencode(text, s)
+  if (id === "crush") return writeCrush(text, s)
+  // These two are edited, not created: without the file there is nothing to edit.
   if (String(text || "").trim() === "") return { error: "not found" }
   if (id === "hermes") return writeHermes(text, s)
   if (id === "dsh") return writeDsh(text, s)
@@ -110,5 +204,5 @@ function write(id, text, server) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { LIST: LIST, get: get, write: write }
+  module.exports = { LIST: LIST, get: get, write: write, probeScript: probeScript }
 }

@@ -338,8 +338,16 @@ server's sheet writes that server into a harness's own configuration:
 | Harness | File | What is written |
 | --- | --- | --- |
 | pi | `~/.pi/agent/models.json` | the provider at this address (or a new `local-<port>`): model id, context |
+| omp | `~/.omp/agent/models.yml` | the provider `local-<port>`: model id, context |
+| OpenCode | `~/.config/opencode/opencode.json` | the provider `local-<port>` with its model and limits |
+| crush | `~/.config/crush/crush.json` | the provider `local-<port>`; crush asks the server for its models |
 | Hermes | `~/.hermes/config.yaml` | `model.default`, `model.base_url`, `model.context_length` |
 | dsh | `~/.dsh/profiles/tui/cordis.patch.yml` | `baseURL` and `model` of the `llamacpp` entry |
+
+Only the harnesses found on the machine are offered (their command is on the
+PATH, or their file exists). pi, omp, OpenCode and crush get their file created
+when it is missing; Hermes and dsh are edited, so they need their own first run.
+None of them is made the harness's default model: pick `local-<port>` there.
 
 The model's name is the one the server answers to (`/v1/models`), the context
 the one it was started with. Nothing else in the file is touched, and the file

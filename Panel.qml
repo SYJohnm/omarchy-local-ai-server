@@ -2213,6 +2213,20 @@ Panel {
   property int harnessOpen: -1          // the sheet showing the harness row
   property string harnessNote: ""
   property var harnessJob: null
+  // The harnesses found on this machine; null until the row is first opened.
+  property var harnessInstalled: null
+  onHarnessOpenChanged: if (root.harnessOpen !== -1) harnessProbe.running = true
+  readonly property var harnessChoices: Harness.LIST.filter(function(h) {
+    return root.harnessInstalled === null || root.harnessInstalled.indexOf(h.id) !== -1 })
+  Process {
+    id: harnessProbe
+    // A login shell: the harnesses are usually on a PATH only it has.
+    command: ["bash", "-lc", Harness.probeScript()]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.harnessInstalled = String(text || "").split("\n").filter(function(l) { return l !== "" })
+    }
+  }
   function writeHarness(index, id, home) {
     var h = Harness.get(String(id).toLowerCase())
     var snap = root.instanceState(index)
@@ -4178,7 +4192,7 @@ Panel {
     function log(): void { root.showingSettings = false; root.showingLogs = true; root.open() }
     // The Tuning page on one instance's profile.
     function tune(index: int): void { root.tuningTarget = Math.max(0, index); page("Tuning") }
-    // Write a running server into a harness's config: pi, hermes or dsh.
+    // Write a running server into a harness's config: one of Harness.LIST's ids.
     // `home` is the home directory to write under; empty is the real one.
     function writeProfile(index: int, harness: string, home: string): void {
       root.harnessOpen = index
@@ -9128,7 +9142,9 @@ Panel {
 
                   // Point an agent harness at this server: the row of
                   // harnesses opens under the buttons.
-                  RowLayout {
+                  // A Flow: the list grows with what is installed, and a row
+                  // of six pushed the sheet wider than the panel.
+                  Flow {
                     Layout.fillWidth: true
                     visible: root.harnessOpen === instRow.index && instRow.up
                     spacing: Style.space(6)
@@ -9136,10 +9152,11 @@ Panel {
                       text: "Write profile to"
                       font.pixelSize: root.fontSizeSmall
                       opacity: 0.7
+                      height: Style.space(22)
+                      verticalAlignment: Text.AlignVCenter
                     }
-                    Item { Layout.fillWidth: true }
                     Repeater {
-                      model: Harness.LIST
+                      model: root.harnessChoices
                       PaperButton {
                         required property var modelData
                         small: true
@@ -9151,8 +9168,8 @@ Panel {
                   }
                   PanelText {
                     Layout.fillWidth: true
-                    visible: root.harnessOpen === instRow.index && instRow.up && root.harnessNote !== ""
-                    text: root.harnessNote
+                    visible: root.harnessOpen === instRow.index && instRow.up && text !== ""
+                    text: root.harnessChoices.length === 0 ? "No agent harness found on this machine." : root.harnessNote
                     wrapMode: Text.WordWrap
                     font.pixelSize: root.fontSizeSmall
                     opacity: 0.7
