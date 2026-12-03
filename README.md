@@ -7,15 +7,17 @@ while a server is running stops it first, then starts the new one as soon as it
 has a model to launch. A **System One** decision model runs *alongside* it, on
 its own port and its own build.
 
-<a href="preview.png"><img src="preview.png" alt="Server, Model and Tuning of the panel"></a>
+<a href="preview.png"><img src="preview.png" alt="The Server, Model, Tuning and Decision pages of the panel"></a>
 
-In the bar it shows a server glyph while idle and the live rate while running —
-<img src="docs/screenshots/bar.png" height="20" alt="15.0 t/s"> — or, while a
-prompt is being read, how far along it is and how fast (`52% - 63 t/s`). A dot
-on the glyph separates a stopped server from one that is up and idle. Click
-opens the panel, right-click hides or shows the rate, and hovering opens a card
-with the model, endpoint, build, both rates and a sparkline of recent
-generation.
+In the bar it draws a small llama that takes the state of the servers: lying
+while nothing runs, standing when one is up and idle, head down while a prompt
+is being read, running while it generates. Beside it comes the live rate —
+<img src="docs/screenshots/bar.png" height="20" alt="a llama and 24.4 t/s"> — or,
+while a prompt is being read, how far along it is and how fast
+(`52% - 63 t/s`). With several servers the number that are up is written small
+beside the llama. Click opens the panel, right-click hides or shows the rate,
+and hovering opens a card with a line a server: model, engine, both rates and a
+graph of recent generation that gives the rate under the pointer.
 
 ollama embeds llama.cpp, so both backends log the same timing lines and one
 parser handles both. ollama resolves the rates per completed request rather
@@ -62,7 +64,7 @@ GB, so delete that folder too if you are done with it.
 | `bwrap` (recommended) | Sandboxes the `--version`/`--help` probe that identifies a build, so a binary you have not vouched for can be identified without being let loose. Shipped with **bubblewrap**, a dependency of flatpak. Without it, builds found by scanning are listed unidentified. |
 | `systemd-run` (recommended) | Keeps the server a detached **systemd** user unit, which is what makes it survive `omarchy restart shell`. Without it the launch falls back to `setsid`. |
 | `git`, `nvidia-smi` or `rocm-smi` | Optional: name builds after their checkout; VRAM-aware suggestions. |
-| A Nerd Font | For the bar glyph and the panel's icons. Omarchy installs JetBrainsMono Nerd Font and the shell draws in it, so nothing to do. |
+| A Nerd Font | For the panel's icons. Omarchy installs JetBrainsMono Nerd Font and the shell draws in it, so nothing to do. |
 
 The server runs as your user and only listens on `127.0.0.1` unless you change
 the host; the panel warns when the host is not loopback, because llama-server
