@@ -286,7 +286,8 @@ pattern.
 **Start on login** in Settings (Backend section) starts the server by itself a few seconds
 after the shell comes up, so the endpoint is there without opening the panel. In
 router mode that brings up the router, and every model in the preset is servable
-straight away.
+straight away. The extra instances that have a model and the decision model,
+when it is enabled, are started with it: a login brings back the whole set.
 
 It is the widget that starts it, not a systemd unit of its own: the widget is
 what resolves the build, renders the router preset from the current profiles and

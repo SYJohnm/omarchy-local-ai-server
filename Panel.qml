@@ -1704,6 +1704,22 @@ Panel {
     }
   }
 
+  // The login start brings back the whole set, not only the first server:
+  // every extra instance that has a model, and the decision model when it is
+  // enabled. Each runner refuses by itself what it cannot start.
+  property bool companionsPending: false
+  function startCompanions() {
+    // They run on llama.cpp builds, which a Strata first server does not wait for.
+    root.companionsPending = !root.buildsProbed
+    if (root.companionsPending) return
+    for (var i = 0; i < extraInstances.count; i++) {
+      var runner = extraInstances.objectAt(i)
+      if (runner && runner.model !== "") runner.start()
+    }
+    var decision = root.decisionRunner()
+    if (decision && decision.model !== "") decision.start()
+  }
+
   Process {
     id: autoStartGuard
     stdout: StdioCollector {
@@ -1711,6 +1727,7 @@ Panel {
       onStreamFinished: {
         if (!root.autoStartReady) return
         root.markAutoStartSpent()
+        root.startCompanions()
         if (String(text).trim() === "active") {
           // Already up, just not answering yet: adopt it instead of replacing it.
           root.adoptRunningServer()
@@ -3789,6 +3806,7 @@ Panel {
   onBuildsProbedChanged: {
     if (root.buildsProbed && root.settingsLoaded && !root.applyingTuning)
       root.applyTuningForSelection()
+    if (root.buildsProbed && root.companionsPending) root.startCompanions()
   }
   onCacheRamChanged: root.touchTuning()
   onTemperatureChanged: root.touchTuning()
@@ -8384,7 +8402,7 @@ Panel {
                 fontSize: root.fontSize
                 text: root.routerMode && root.backend === "llamacpp"
                   ? "Start the router automatically when the shell starts, a few seconds in"
-                  : "Start this server automatically when the shell starts, a few seconds in"
+                  : "Start every server set up here (instances and decision model) when the shell starts, a few seconds in"
               }
             }
             // Decision model (System One) --------------------------------
