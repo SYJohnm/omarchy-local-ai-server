@@ -531,6 +531,12 @@ model=D:/b.gguf"));
     }
 
     #[test]
+    fn a_model_without_a_section_does_not_write_into_another_models() {
+        let text = "[*]\nctx-size=65536\n\n[Other]\nmodel=D:/b.gguf\n";
+        assert_eq!(set_ini_in(text, "Qwen", "lora", "D:/a.gguf"), text);
+    }
+
+    #[test]
     fn reads_llama_cpp_timings_and_tells_the_two_apart() {
         let pp = "prompt eval time =     123.45 ms /    23 tokens (    5.37 ms per token,   186.30 tokens per second)";
         let tg = "       eval time =    1234.50 ms /   128 runs   (    9.65 ms per token,   103.69 tokens per second)";
@@ -616,6 +622,7 @@ pub fn set_ini_in(text: &str, model: &str, key: &str, value: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut section = String::new();
     let mut done = false;
+    let mut seen = false;
     let mut end_of_section: Option<usize> = None;
 
     for line in text.lines() {
@@ -626,6 +633,7 @@ pub fn set_ini_in(text: &str, model: &str, key: &str, value: &str) -> String {
                 end_of_section = Some(out.len());
             }
             section = inner.to_string();
+            seen |= section == model;
             out.push(line.to_string());
             continue;
         }
@@ -644,7 +652,9 @@ pub fn set_ini_in(text: &str, model: &str, key: &str, value: &str) -> String {
         }
         out.push(line.to_string());
     }
-    if !done && !value.is_empty() {
+    // A model with no section has nowhere to take the key: the end of the file is the
+    // end of another model's section, and the key would become that model's.
+    if !done && !value.is_empty() && seen {
         let at = end_of_section.unwrap_or(out.len());
         // keep the blank line that separates sections below the new key
         let at = (0..at).rev().find(|i| !out[*i].trim().is_empty()).map_or(at, |i| i + 1);

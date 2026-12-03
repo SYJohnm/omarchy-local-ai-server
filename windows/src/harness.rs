@@ -63,18 +63,30 @@ pub fn apply(h: &Harness, t: &Target) -> Result<String, String> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(&p, &out).map_err(|e| e.to_string())?;
+    write_keeping(&p, &out)?;
     // pi keeps a second file whose keys name the provider we may just have renamed.
     if h.id == "pi" {
         let s = p.with_file_name("settings.json");
         let was = std::fs::read_to_string(&s).unwrap_or_default();
         if let Some(fixed) = pi_follow_rename(&text, &out, &was, t) {
-            if std::fs::write(&s, fixed).is_ok() {
+            if write_keeping(&s, &fixed).is_ok() {
                 note.push_str(", thinking level kept");
             }
         }
     }
     Ok(note)
+}
+
+/// Write a harness's file, keeping the one that was there beside it as
+/// `<name>.bak-local-ai`, the way the Omarchy widget does: the file is someone else's,
+/// and a patch that went wrong must be one copy away from undone.
+pub fn write_keeping(p: &std::path::Path, text: &str) -> Result<(), String> {
+    if p.exists() {
+        let mut bak = p.as_os_str().to_owned();
+        bak.push(".bak-local-ai");
+        std::fs::copy(p, bak).map_err(|e| format!("could not keep the old file: {e}"))?;
+    }
+    std::fs::write(p, text).map_err(|e| e.to_string())
 }
 
 /// pi keys per-provider settings by `provider/model`, so renaming a provider orphans
@@ -339,6 +351,20 @@ mod tests {
             engine: "rustingstrata".into(),
             efforts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_file_that_was_there_is_kept_beside_the_new_one() {
+        let dir = std::env::temp_dir().join(format!("lais-bak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("models.json");
+        // nothing there yet: nothing to keep, and no empty backup either
+        write_keeping(&p, "one").unwrap();
+        assert!(!dir.join("models.json.bak-local-ai").exists());
+        write_keeping(&p, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(dir.join("models.json.bak-local-ai")).unwrap(), "one");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

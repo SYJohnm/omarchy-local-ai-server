@@ -124,6 +124,11 @@ llama.cpp applies the same adapter on the same file - the first token's five can
 all move, and the fifth changes identity - and also says nothing about it at any
 verbosity. So neither engine's log tells you whether an adapter took; the output does.
 
+## Harness files
+
+`use in pi | Hermes | dsh` writes the running server into the harness's own file. The
+file as it was is kept beside it as `<name>.bak-local-ai`, as on Omarchy.
+
 ## Servers the panel did not start
 
 A port being taken is not a server being there, so the panel asks what is on it:
