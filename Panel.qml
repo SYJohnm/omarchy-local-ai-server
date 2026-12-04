@@ -2251,11 +2251,12 @@ Panel {
     if (!snap.running) { root.harnessNote = "Server " + index + " is not running."; return }
     if (harnessReadProc.running || harnessWriteProc.running) return
     var dir = String(home || "") !== "" ? String(home) : Quickshell.env("HOME")
-    root.harnessJob = { harness: h, index: index, port: snap.port, path: dir + "/" + h.path }
+    root.harnessJob = { harness: h, index: index, port: snap.port, path: dir + "/" + h.path,
+                        followPath: h.follows ? dir + "/" + h.follows : "" }
     root.harnessNote = h.label + ": reading…"
     harnessReadProc.command = ["sh", "-c",
-      'curl -s --max-filesize 4194304 -m 3 "http://$1:$2/v1/models"; printf "\\n\\036\\n"; cat -- "$3" 2>/dev/null',
-      "_", root.host, String(snap.port), root.harnessJob.path]
+      'curl -s --max-filesize 4194304 -m 3 "http://$1:$2/v1/models"; printf "\\n\\036\\n"; cat -- "$3" 2>/dev/null; printf "\\n\\036\\n"; [ -n "$4" ] && cat -- "$4" 2>/dev/null',
+      "_", root.host, String(snap.port), root.harnessJob.path, root.harnessJob.followPath]
     harnessReadProc.running = true
   }
   Process {
@@ -2265,11 +2266,12 @@ Panel {
       onStreamFinished: {
         var job = root.harnessJob
         if (!job) return
-        var cut = text.indexOf("\n\x1e\n")
+        // The server's models, the harness's file, and the second file it keeps.
+        var parts = text.split("\n\x1e\n")
         var model = ""
-        try { model = String(JSON.parse(text.slice(0, cut)).data[0].id || "") } catch (e) {}
+        try { model = String(JSON.parse(parts[0]).data[0].id || "") } catch (e) {}
         var stat = root.serverStats[String(job.port)]
-        var result = Harness.write(job.harness.id, cut === -1 ? "" : text.slice(cut + 3), {
+        var result = Harness.write(job.harness.id, parts.length > 1 ? parts[1] : "", {
           baseUrl: "http://" + root.host + ":" + job.port + "/v1",
           port: job.port,
           model: model,
@@ -2287,11 +2289,12 @@ Panel {
         // The file goes in on stdin, never as an argument: a harness's file can
         // hold API keys, and a command line is readable by every local account.
         // A file made here is private for the same reason.
-        harnessWriteProc.text = result.text
-        harnessWriteProc.command = ["sh", "-c",
-          'umask 077; [ -e "$1" ] && cp -p -- "$1" "$1.bak-local-ai"; mkdir -p -- "$(dirname -- "$1")" && cat > "$1"',
-          "_", job.path]
-        harnessWriteProc.running = true
+        job.writes = [{ path: job.path, text: result.text }]
+        // A provider that changed name is named in the harness's second file too.
+        var followed = result.was && job.followPath !== "" && parts.length > 2
+          ? Harness.follow(job.harness.id, parts[2], result.was, result.key) : ""
+        if (followed !== "") job.writes.push({ path: job.followPath, text: followed })
+        harnessWriteProc.next()
       }
     }
   }
@@ -2299,6 +2302,14 @@ Panel {
     id: harnessWriteProc
     property string text: ""
     stdinEnabled: true
+    function next() {
+      var w = root.harnessJob.writes.shift()
+      text = w.text
+      command = ["sh", "-c",
+        'umask 077; [ -e "$1" ] && cp -p -- "$1" "$1.bak-local-ai"; mkdir -p -- "$(dirname -- "$1")" && cat > "$1"',
+        "_", w.path]
+      running = true
+    }
     onStarted: {
       write(text)
       text = ""
@@ -2307,6 +2318,7 @@ Panel {
     onExited: function(code) {
       stdinEnabled = true
       var job = root.harnessJob
+      if (job && code === 0 && job.writes.length > 0) { Qt.callLater(next); return }
       root.harnessJob = null
       if (!job) return
       root.harnessNote = code === 0

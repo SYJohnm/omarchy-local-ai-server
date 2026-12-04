@@ -7,12 +7,17 @@
 // the new text out -- so nothing here touches the disk and all of it is
 // tested under Node. Only what describes the server is changed: keys, other
 // providers, comments and everything else in the file stay as they were.
+//
+// In every harness that names its providers, the provider is called after the
+// engine that answers (`rustingstrata`, `llamacpp`, `ollama`): the name is
+// what a harness shows beside a model, so it is what says which engine runs it.
 
 // `path` is under the home directory; `bin` is the command that says the
 // harness is installed when it has no file yet. `create` marks a file this
 // module can start from nothing; the others need the harness's own first run.
+// `follows` is a second file that names the provider and has to follow a rename.
 var LIST = [
-  { id: "pi",       label: "pi",       bin: "pi",       path: ".pi/agent/models.json", create: true },
+  { id: "pi",       label: "pi",       bin: "pi",       path: ".pi/agent/models.json", create: true, follows: ".pi/agent/settings.json" },
   { id: "omp",      label: "omp",      bin: "omp",      path: ".omp/agent/models.yml", create: true },
   { id: "opencode", label: "OpenCode", bin: "opencode", path: ".config/opencode/opencode.json", create: true },
   { id: "crush",    label: "crush",    bin: "crush",    path: ".config/crush/crush.json", create: true },
@@ -30,15 +35,50 @@ function probeScript() {
 function contextOf(s) { return Number(s.ctx) > 0 ? Number(s.ctx) : 8192 }
 function outputOf(s) { return Math.min(8192, contextOf(s)) }
 
-// A JSON config with this server under `providers["local-<port>"]`.
-function writeJsonProvider(text, s, file, entry) {
+function sameUrl(a, b) {
+  return String(a || "").replace(/\/+$/, "") === String(b || "").replace(/\/+$/, "")
+}
+
+// What a provider is called: the engine that answers. `<engine>-<port>` when
+// that name is held by a provider somewhere else (a second server of the same
+// engine); `local-<port>` when the engine is not known.
+function providerKey(s, taken) {
+  var base = s.engine || ("local-" + s.port)
+  return taken(base) ? base + "-" + s.port : base
+}
+
+// The provider that points at this server now, whatever it is called.
+function keyAt(providers, s, urlOf) {
+  for (var k in providers) if (providers[k] && sameUrl(urlOf(providers[k]), s.baseUrl)) return k
+  return ""
+}
+
+// `providers` with `key: entry` where `was` stood, or at the end.
+function placed(providers, was, key, entry) {
+  var out = {}
+  for (var k in providers) {
+    if (k === was) out[key] = entry
+    else if (k !== key) out[k] = providers[k]
+  }
+  out[key] = entry
+  return out
+}
+
+function renamedNote(key, was) {
+  return "provider " + key + (was && was !== key ? ", was " + was : "")
+}
+
+// A JSON config with this server under `providers[<engine>]`. The provider
+// that pointed at this address before, under any name, is the one replaced.
+function writeJsonProvider(text, s, file, entry, urlOf) {
   var data
   try { data = String(text || "").trim() === "" ? {} : JSON.parse(text) } catch (e) { return { error: file + " is not plain JSON" } }
   if (!data || typeof data !== "object" || Array.isArray(data)) return { error: file + " is not a JSON object" }
   if (!data.providers || typeof data.providers !== "object") data.providers = {}
-  var key = "local-" + s.port
-  data.providers[key] = entry
-  return { text: JSON.stringify(data, null, 2) + "\n", note: "provider " + key }
+  var was = keyAt(data.providers, s, urlOf)
+  var key = providerKey(s, function(k) { return k !== was && data.providers[k] !== undefined })
+  data.providers = placed(data.providers, was, key, entry)
+  return { text: JSON.stringify(data, null, 2) + "\n", note: renamedNote(key, was) }
 }
 
 // OpenCode 2: an OpenAI-compatible provider with its one model.
@@ -54,7 +94,7 @@ function writeOpencode(text, s) {
     name: (s.label || "Local server") + " :" + s.port,
     settings: { baseURL: s.baseUrl, apiKey: "local" },
     models: models
-  })
+  }, function(p) { return p.settings && p.settings.baseURL })
 }
 
 // crush asks the server for its models itself.
@@ -62,7 +102,7 @@ function writeCrush(text, s) {
   return writeJsonProvider(text, s, "crush.json", {
     name: (s.label || "Local server") + " :" + s.port,
     base_url: s.baseUrl, type: "completions", api_key: "local", discover_models: true
-  })
+  }, function(p) { return p.base_url })
 }
 
 // Takes out the block that starts at the line matching `head` and runs until
@@ -78,12 +118,35 @@ function dropBlock(lines, head, ends) {
   return -1
 }
 
-// omp: models.yml, the provider "local-<port>" under `providers:`.
+function escapeRe(t) { return String(t).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") }
+
+// The providers under a top-level YAML `providers:` block: each one's address
+// (the value of `urlKey`, "" when it has none), and the name of the one that
+// points at this server.
+function yamlProviders(lines, s, urlKey) {
+  var urls = {}, at = "", inside = false, cur = ""
+  var url = new RegExp("^\\s+" + urlKey + ":\\s*[\"']?([^\"'\\s]+)")
+  for (var i = 0; i < lines.length; i++) {
+    if (/^\S/.test(lines[i])) { inside = /^providers:\s*$/.test(lines[i]); cur = ""; continue }
+    if (!inside) continue
+    var head = /^  ([^\s:#][^:]*):\s*$/.exec(lines[i])
+    if (head) { cur = head[1]; urls[cur] = ""; continue }
+    var m = url.exec(lines[i])
+    if (!m || cur === "") continue
+    urls[cur] = m[1]
+    if (at === "" && sameUrl(m[1], s.baseUrl)) at = cur
+  }
+  return { urls: urls, at: at }
+}
+
+// omp: models.yml, the provider named after the engine under `providers:`.
 function writeOmp(text, s) {
   var lines = String(text || "").replace(/\n+$/, "").split("\n")
   if (lines.length === 1 && lines[0] === "") lines = []
-  var key = "local-" + s.port
-  dropBlock(lines, new RegExp("^  " + key + ":\\s*$"), function(l) { return /^ {0,2}\S/.test(l) })
+  var have = yamlProviders(lines, s, "baseUrl")
+  var key = providerKey(s, function(k) { return k !== have.at && have.urls[k] !== undefined })
+  var ends = function(l) { return /^ {0,2}\S/.test(l) }
+  if (have.at !== "") dropBlock(lines, new RegExp("^  " + escapeRe(have.at) + ":\\s*$"), ends)
   var top = -1
   for (var i = 0; i < lines.length; i++) if (/^providers:\s*$/.test(lines[i])) { top = i; break }
   if (top === -1) { lines.push("providers:"); top = lines.length - 1 }
@@ -103,7 +166,7 @@ function writeOmp(text, s) {
     "        contextWindow: " + contextOf(s),
     "        maxTokens: " + outputOf(s),
     "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}")
-  return { text: lines.join("\n") + "\n", note: "provider " + key }
+  return { text: lines.join("\n") + "\n", note: renamedNote(key, have.at) }
 }
 
 function get(id) {
@@ -111,46 +174,19 @@ function get(id) {
   return null
 }
 
-function sameUrl(a, b) {
-  return String(a || "").replace(/\/+$/, "") === String(b || "").replace(/\/+$/, "")
-}
-
 // pi: models.json, one provider a server. The provider already pointing at
-// this address is updated in place (it keeps its compat block and its key);
-// otherwise one is added under "local-<port>".
-// Provider names that claim an engine.
-var ENGINE_NAMES = ["llamacpp", "llama.cpp", "llama-cpp", "ollama", "rustingstrata", "polystrata"]
-
+// this address is carried over whole (its compat block, its API key) under the
+// engine's name; otherwise one is added.
 function writePi(text, s) {
   var data
   try { data = String(text || "").trim() === "" ? {} : JSON.parse(text) } catch (e) { return { error: "models.json is not valid JSON" } }
   if (!data.providers || typeof data.providers !== "object") data.providers = {}
-  var key = ""
-  for (var k in data.providers) if (sameUrl(data.providers[k].baseUrl, s.baseUrl)) { key = k; break }
   var ctx = Number(s.ctx) || 0
-  // A provider called after an engine says which engine answers, so it cannot
-  // keep the name of the one that used to: `llamacpp` for a port RustingStrata
-  // now serves. The entry is carried over under the engine that answers. A name
-  // of the user's own (`local-llama`) names no engine and is left alone: other
-  // tools may know the provider by it.
-  // shortcut: pi's settings.json may still name the old key (default provider,
-  // thinking levels), the note says so; follow it there if this proves common.
-  var was = ""
-  if (key !== "" && s.engine && key !== s.engine && ENGINE_NAMES.indexOf(key) !== -1) {
-    var want = data.providers[s.engine] ? s.engine + "-" + s.port : s.engine
-    if (!data.providers[want]) {
-      var moved = {}
-      for (var o in data.providers) moved[o === key ? want : o] = data.providers[o]
-      data.providers = moved
-      was = key
-      key = want
-    }
-  }
-  if (key === "") {
-    key = "local-" + s.port
-    data.providers[key] = { name: s.label || "Local server", baseUrl: s.baseUrl, api: "openai-completions", apiKey: "local", models: [] }
-  }
-  var p = data.providers[key]
+  var was = keyAt(data.providers, s, function(p) { return p.baseUrl })
+  var key = providerKey(s, function(k) { return k !== was && data.providers[k] !== undefined })
+  var p = was !== "" ? data.providers[was]
+    : { name: s.label || "Local server", baseUrl: s.baseUrl, api: "openai-completions", apiKey: "local", models: [] }
+  data.providers = placed(data.providers, was, key, p)
   if (s.label) p.name = s.label
   var m = (p.models && p.models[0]) || { reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }
   m.id = s.model
@@ -160,8 +196,31 @@ function writePi(text, s) {
   m.maxTokens = Math.min(Number(m.maxTokens) || 8192, m.contextWindow)
   // One server, one model: a list left from a router would offer names this server does not answer to.
   p.models = [m]
-  return { text: JSON.stringify(data, null, 2) + "\n",
-           note: "provider " + key + (was ? ", was " + was + ": point pi at the new name" : "") }
+  return { text: JSON.stringify(data, null, 2) + "\n", note: renamedNote(key, was),
+           was: was !== key ? was : "", key: key }
+}
+
+// pi's settings.json names providers too: the default one, and a thinking
+// level a `provider/model`. They follow the provider to its new name, or a
+// level someone turned off comes back on. "" when nothing in it changes.
+function followPi(text, was, key) {
+  var data
+  try { data = JSON.parse(text) } catch (e) { return "" }
+  if (!was || !key || !data || typeof data !== "object" || Array.isArray(data)) return ""
+  var changed = false
+  if (data.defaultProvider === was) { data.defaultProvider = key; changed = true }
+  var levels = data.modelThinkingLevels
+  if (levels && typeof levels === "object") {
+    var out = {}
+    for (var k in levels) {
+      var to = k.indexOf(was + "/") === 0 ? key + "/" + k.slice(was.length + 1) : k
+      if (to !== k) changed = true
+      // a level already set under the new name wins over the one moving in
+      if (to === k || levels[to] === undefined) out[to] = levels[k]
+    }
+    data.modelThinkingLevels = out
+  }
+  return changed ? JSON.stringify(data, null, 2) + "\n" : ""
 }
 
 // Sets `key: value` in a block of YAML lines that share `indent`, between
@@ -174,21 +233,52 @@ function setYamlKey(lines, from, to, indent, key, value) {
   return 1
 }
 
-// Hermes: config.yaml has one model, under the top-level `model:` key.
+// Hermes: the server goes in as an entry of the top-level `providers:` block,
+// called after the engine and carrying the address, so that it can be picked
+// with /model. Which model Hermes starts on is the user's choice and is left
+// alone -- unless the `model:` block already points at this server, and then
+// it is kept true: the model's name, its context, the provider's name. Other
+// entries of `providers:` stay, another tool's entry at this address included.
 function writeHermes(text, s) {
   var lines = String(text || "").split("\n")
-  var from = -1
+  var have = yamlProviders(lines, s, "base_url")
+  var key = providerKey(s, function(k) { return have.urls[k] !== undefined && !sameUrl(have.urls[k], s.baseUrl) })
+  var from = -1, mine = false
   for (var i = 0; i < lines.length; i++) if (/^model:\s*$/.test(lines[i])) { from = i; break }
-  if (from === -1) return { error: "no model: block in config.yaml" }
   var to = lines.length
-  for (var j = from + 1; j < lines.length; j++) if (/^\S/.test(lines[j])) { to = j; break }
-  var set = [["default", s.model], ["provider", "custom"], ["base_url", s.baseUrl]]
-  if (Number(s.ctx) > 0) set.push(["context_length", String(s.ctx)])
-  for (var k = 0; k < set.length; k++) to += setYamlKey(lines, from, to, "  ", set[k][0], set[k][1])
-  return { text: lines.join("\n"), note: "model.default" }
+  for (var j = from + 1; from !== -1 && j < lines.length; j++) {
+    if (/^\S/.test(lines[j])) { to = j; break }
+    var u = /^  base_url:\s*["']?([^"'\s]+)/.exec(lines[j])
+    if (u && sameUrl(u[1], s.baseUrl)) mine = true
+  }
+  if (mine) {
+    var set = [["default", s.model], ["provider", key]]
+    if (Number(s.ctx) > 0) set.push(["context_length", String(s.ctx)])
+    for (var k = 0; k < set.length; k++) to += setYamlKey(lines, from, to, "  ", set[k][0], set[k][1])
+  }
+
+  var top = -1
+  for (var t = 0; t < lines.length; t++) if (/^providers:\s*$/.test(lines[t])) { top = t; break }
+  if (top === -1) {
+    // before the empty string a final newline leaves at the end
+    var end = lines.length > 0 && lines[lines.length - 1] === "" ? lines.length - 1 : lines.length
+    lines.splice(end, 0, "providers:")
+    top = end
+  }
+  var head = -1, stop = lines.length
+  for (var b = top + 1; b < lines.length; b++) {
+    if (/^\S/.test(lines[b])) { stop = b; break }
+    if (head === -1 && lines[b] === "  " + key + ":") head = b
+    else if (head !== -1 && /^  \S/.test(lines[b])) { stop = b; break }
+  }
+  if (head === -1) { lines.splice(top + 1, 0, "  " + key + ":"); head = top + 1; stop = head + 1 }
+  stop += setYamlKey(lines, head, stop, "    ", "base_url", s.baseUrl)
+  setYamlKey(lines, head, stop, "    ", "name", s.label || "Local server")
+  return { text: lines.join("\n"), note: "provider " + key + (mine ? ", and the model it starts on" : "") }
 }
 
-// dsh: the `- id: llamacpp` entry of the profile's patch layer.
+// dsh: the `- id: llamacpp` entry of the profile's patch layer. That id is the
+// plugin dsh loads to talk to such a server, not a name this module chooses.
 function writeDsh(text, s) {
   var lines = String(text || "").split("\n")
   var from = -1
@@ -210,7 +300,8 @@ function writeDsh(text, s) {
  * @param {string} id      one of LIST's ids
  * @param {string} text    the file as it is now ("" when it does not exist)
  * @param {object} server  { baseUrl, port, model, ctx, label, engine }
- * @returns {{text: string, note: string}|{error: string}}
+ * @returns {{text: string, note: string, was?: string, key?: string}|{error: string}}
+ *          `was` is the name the provider had when it has just been renamed.
  */
 function write(id, text, server) {
   var s = server || {}
@@ -226,6 +317,14 @@ function write(id, text, server) {
   return { error: "unknown harness" }
 }
 
+/**
+ * The harness's second file (`follows`) after its provider went from `was` to
+ * `key`, or "" when it has nothing to change.
+ */
+function follow(id, text, was, key) {
+  return id === "pi" ? followPi(text, was, key) : ""
+}
+
 if (typeof module !== "undefined") {
-  module.exports = { LIST: LIST, get: get, write: write, probeScript: probeScript }
+  module.exports = { LIST: LIST, get: get, write: write, follow: follow, probeScript: probeScript }
 }

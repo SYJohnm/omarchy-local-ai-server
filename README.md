@@ -344,35 +344,42 @@ by a previous session.
 ## Pointing an agent harness at a server
 
 Without a router a server is one port and one model. **Profile ›** on a running
-server's sheet writes that server into a harness's own configuration:
+server's sheet writes that server into a harness's own configuration, as a
+provider the harness can switch to (`/model` or its equivalent):
 
 | Harness | File | What is written |
 | --- | --- | --- |
-| pi | `~/.pi/agent/models.json` | the provider at this address (or a new `local-<port>`): model id, context |
-| omp | `~/.omp/agent/models.yml` | the provider `local-<port>`: model id, context |
-| OpenCode | `~/.config/opencode/opencode.json` | the provider `local-<port>` with its model and limits |
-| crush | `~/.config/crush/crush.json` | the provider `local-<port>`; crush asks the server for its models |
-| Hermes | `~/.hermes/config.yaml` | `model.default`, `model.base_url`, `model.context_length` |
+| pi | `~/.pi/agent/models.json` | a provider with the model id and its context |
+| omp | `~/.omp/agent/models.yml` | a provider with the model id and its context |
+| OpenCode | `~/.config/opencode/opencode.json` | a provider with its model and limits |
+| crush | `~/.config/crush/crush.json` | a provider; crush asks the server for its models |
+| Hermes | `~/.hermes/config.yaml` | an entry of `providers:` with the address |
 | dsh | `~/.dsh/profiles/tui/cordis.patch.yml` | `baseURL` and `model` of the `llamacpp` entry |
+
+**The provider is called after the engine that answers**: `rustingstrata`,
+`llamacpp`, `ollama`. A harness shows that name beside the model, so it is what
+says which engine runs it. A second server of the same engine takes
+`<engine>-<port>`. A provider that already pointed at the server's address
+under another name -- an older `local-<port>`, or one of your own -- is the one
+replaced, so the same server is never listed twice; pi's keeps what it carried
+(API key, compat block), and pi's `settings.json` follows the new name where it
+named the old one (default provider, thinking levels). Hermes is the exception:
+other entries of its `providers:` block are left alone. dsh has no name to
+choose: `llamacpp` is the plugin it loads for such a server.
+
+**What a harness starts on is not changed.** The server is added to the list,
+not made the default. Hermes's `model:` block is touched only when it already
+points at this server, to keep its model name and context true.
 
 Only the harnesses found on the machine are offered (their command is on the
 PATH, or their file exists). pi, omp, OpenCode and crush get their file created
 when it is missing; Hermes and dsh are edited, so they need their own first run.
-None of them is made the harness's default model: pick `local-<port>` there.
-
-In pi, a provider already pointing at the server's address is updated in place
-and called after the engine that answers now. If its key is itself an engine's
-name and another engine has taken the port (`llamacpp` for a port RustingStrata
-serves), the entry moves under the right engine's name and the panel says so;
-a key of your own, such as `local-llama`, is kept.
 
 The model's name is the one the server answers to (`/v1/models`), the context
 the one it was started with. Nothing else in the file is touched, and the file
 as it was is kept beside it with the suffix `.bak-local-ai`. The new text is
 handed to the writer on its standard input, never on a command line, since a
-harness's file can hold API keys; a file created here is private (`0600`). pi takes one
-provider a server; Hermes and dsh have one model, so the last server written
-is the one they use.
+harness's file can hold API keys; a file created here is private (`0600`).
 
 ## Decision model alongside the chat model
 

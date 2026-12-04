@@ -2,15 +2,17 @@ const test = require("node:test")
 const assert = require("node:assert")
 const Harness = require("../Harness.js")
 
-const server = { baseUrl: "http://127.0.0.1:8080/v1", port: 8080, model: "qwen36-35b-iq3-rustingstrata", ctx: 65536, label: "RustingStrata" }
+const server = { baseUrl: "http://127.0.0.1:8080/v1", port: 8080, model: "qwen36-35b-iq3-rustingstrata", ctx: 65536, label: "RustingStrata", engine: "rustingstrata" }
 
-test("pi: the provider at this address is updated and keeps what is its own", () => {
+test("pi: the provider at this address is carried over under the engine's name", () => {
   const before = JSON.stringify({ providers: {
     "local-llama": { name: "Local", baseUrl: "http://127.0.0.1:8080/v1/", apiKey: "k", compat: { thinkingFormat: "qwen" },
       models: [{ id: "Old-Name", name: "Old-Name", reasoning: true, contextWindow: 4096, maxTokens: 8192, cost: { input: 0.15 } }, { id: "router-leftover" }] },
     cloud: { baseUrl: "https://example.test/v1", apiKey: "secret", models: [{ id: "x" }] } } })
   const out = JSON.parse(Harness.write("pi", before, server).text)
-  const p = out.providers["local-llama"]
+  assert.deepStrictEqual(Object.keys(out.providers), ["rustingstrata", "cloud"])
+  const p = out.providers.rustingstrata
+  assert.strictEqual(p.apiKey, "k")                            // kept
   assert.deepStrictEqual(p.models.map(m => m.id), ["qwen36-35b-iq3-rustingstrata"])
   assert.strictEqual(p.models[0].contextWindow, 65536)
   assert.strictEqual(p.models[0].maxTokens, 8192)
@@ -20,19 +22,33 @@ test("pi: the provider at this address is updated and keeps what is its own", ()
 })
 
 test("pi: a server nothing points at yet gets a provider of its own", () => {
-  const sub = { baseUrl: "http://127.0.0.1:8082/v1", port: 8082, model: "lfm3-sub", ctx: 8192, label: "llama.cpp" }
+  const sub = { baseUrl: "http://127.0.0.1:8082/v1", port: 8082, model: "lfm3-sub", ctx: 8192, label: "llama.cpp", engine: "llamacpp" }
   const out = JSON.parse(Harness.write("pi", "", sub).text)
-  assert.strictEqual(out.providers["local-8082"].baseUrl, "http://127.0.0.1:8082/v1")
-  assert.strictEqual(out.providers["local-8082"].models[0].id, "lfm3-sub")
-  assert.strictEqual(out.providers["local-8082"].models[0].maxTokens, 8192)
+  assert.strictEqual(out.providers.llamacpp.baseUrl, "http://127.0.0.1:8082/v1")
+  assert.strictEqual(out.providers.llamacpp.models[0].id, "lfm3-sub")
+  assert.strictEqual(out.providers.llamacpp.models[0].maxTokens, 8192)
+  // an engine nobody named still gets a provider
+  assert.ok(JSON.parse(Harness.write("pi", "", Object.assign({}, sub, { engine: "" })).text).providers["local-8082"])
   assert.ok(Harness.write("pi", "{ not json", sub).error)
 })
 
-test("Hermes: only the model block changes", () => {
-  const before = "model:\n  default: Old\n  provider: custom\n  base_url: http://127.0.0.1:9999/v1\nproviders:\n  local-llama:\n    base_url: http://keep/v1\nagent:\n  reasoning_effort: minimal\n"
-  assert.strictEqual(Harness.write("hermes", before, server).text,
-    "model:\n  context_length: 65536\n  default: qwen36-35b-iq3-rustingstrata\n  provider: custom\n  base_url: http://127.0.0.1:8080/v1\nproviders:\n  local-llama:\n    base_url: http://keep/v1\nagent:\n  reasoning_effort: minimal\n")
-  assert.ok(Harness.write("hermes", "agent:\n  x: 1\n", server).error)
+test("Hermes: the server is added as a provider, and the model it starts on is left alone", () => {
+  // started on a cloud model: the local server becomes one more provider to switch to
+  const cloud = "model:\n  default: gpt-x\n  provider: openai\nproviders:\n  local-llama:\n    base_url: http://keep/v1\nagent:\n  reasoning_effort: minimal\n"
+  assert.strictEqual(Harness.write("hermes", cloud, server).text,
+    "model:\n  default: gpt-x\n  provider: openai\nproviders:\n  rustingstrata:\n    name: RustingStrata\n    base_url: http://127.0.0.1:8080/v1\n  local-llama:\n    base_url: http://keep/v1\nagent:\n  reasoning_effort: minimal\n")
+
+  // already started on this server: what it says about it is kept true
+  const before = "model:\n  default: Old\n  provider: custom\n  base_url: http://127.0.0.1:8080/v1\nagent:\n  x: 1\n"
+  const once = Harness.write("hermes", before, server).text
+  assert.strictEqual(once,
+    "model:\n  context_length: 65536\n  default: qwen36-35b-iq3-rustingstrata\n  provider: rustingstrata\n  base_url: http://127.0.0.1:8080/v1\nagent:\n  x: 1\nproviders:\n  rustingstrata:\n    name: RustingStrata\n    base_url: http://127.0.0.1:8080/v1\n")
+  // written again: the same file, not a second entry
+  assert.strictEqual(Harness.write("hermes", once, server).text, once)
+
+  // the engine's name held by a provider somewhere else is not taken over
+  const held = Harness.write("hermes", "providers:\n  rustingstrata:\n    base_url: http://elsewhere/v1\n", server).text
+  assert.ok(held.includes("  rustingstrata-8080:\n") && held.includes("    base_url: http://elsewhere/v1"), held)
   assert.strictEqual(Harness.write("hermes", "", server).error, "not found")
 })
 
@@ -47,16 +63,17 @@ test("a server that names no model is not written anywhere", () => {
   assert.ok(Harness.write("pi", "{}", { baseUrl: "http://h/v1", model: "" }).error)
 })
 
-const small = { baseUrl: "http://127.0.0.1:8082/v1", port: 8082, model: "lfm3-sub", ctx: 16384, label: "llama.cpp" }
+const small = { baseUrl: "http://127.0.0.1:8082/v1", port: 8082, model: "lfm3-sub", ctx: 16384, label: "llama.cpp", engine: "llamacpp" }
 
 test("omp: the provider is created, then replaced in place beside the others", () => {
   const first = Harness.write("omp", "", small)
-  assert.match(first.text, /^providers:\n  local-8082:\n    baseUrl: http:\/\/127\.0\.0\.1:8082\/v1\n/)
+  assert.match(first.text, /^providers:\n  llamacpp:\n    baseUrl: http:\/\/127\.0\.0\.1:8082\/v1\n/)
   assert.match(first.text, /contextWindow: 16384/)
 
-  const before = "providers:\n  other:\n    baseUrl: x\n  local-8082:\n    baseUrl: old\n    models:\n      - id: a\nfoo: 1\n"
+  // the entry written before the providers were called after engines
+  const before = "providers:\n  other:\n    baseUrl: x\n  local-8082:\n    baseUrl: http://127.0.0.1:8082/v1\n    models:\n      - id: a\nfoo: 1\n"
   const out = Harness.write("omp", before, small).text
-  assert.ok(!out.includes("baseUrl: old"), "the old entry was left beside the new one")
+  assert.ok(!out.includes("local-8082") && !out.includes("- id: a"), "the old entry was left beside the new one")
   assert.ok(out.includes("  other:\n    baseUrl: x\nfoo: 1\n"), "another provider or key was lost")
   assert.equal(Harness.write("omp", out, small).text, out, "writing twice changed the file")
 })
@@ -68,11 +85,14 @@ test("OpenCode and crush: a provider is added and the rest of the file is kept",
     assert.equal(data.theme, "system")
     assert.deepEqual(data.plugins, ["p"])
     assert.equal(data.providers.mine.name, "kept")
-    assert.ok(data.providers["local-8082"], id + " has no provider for the server")
+    assert.ok(data.providers.llamacpp, id + " has no provider for the server")
   }
-  const oc = JSON.parse(Harness.write("opencode", "", small).text).providers["local-8082"]
+  const oc = JSON.parse(Harness.write("opencode", "", small).text).providers.llamacpp
   assert.equal(oc.settings.baseURL, small.baseUrl)
   assert.equal(oc.models["lfm3-sub"].limit.context, 16384)
+  // the provider written under the old name is the one replaced, not kept beside
+  const old = JSON.stringify({ providers: { "local-8082": { base_url: small.baseUrl }, llamacpp: { base_url: "http://elsewhere/v1" } } })
+  assert.deepEqual(Object.keys(JSON.parse(Harness.write("crush", old, small).text).providers), ["llamacpp-8082", "llamacpp"])
   // A file with comments is not rewritten blind: its comments would be lost.
   assert.ok(Harness.write("opencode", "{ // mine\n}", small).error)
 })
@@ -108,9 +128,27 @@ test("pi: a provider named after another engine takes the name of the one that a
   assert.strictEqual(two.rustingstrata.baseUrl, "http://127.0.0.1:9000/v1")
   assert.strictEqual(two["rustingstrata-8080"].baseUrl, "http://127.0.0.1:8080/v1")
 
-  // a name of the user's own names no engine: the key stays, only what it is called follows
+  // a name of the user's own moves as well: every provider is called after its engine
   const own = JSON.stringify({ providers: { "local-llama": { name: "Local llama-server", baseUrl: "http://127.0.0.1:8080/v1" } } })
-  const kept = JSON.parse(Harness.write("pi", own, strata).text).providers
-  assert.deepStrictEqual(Object.keys(kept), ["local-llama"])
-  assert.strictEqual(kept["local-llama"].name, "RustingStrata")
+  const moved = Harness.write("pi", own, strata)
+  assert.deepStrictEqual(Object.keys(JSON.parse(moved.text).providers), ["rustingstrata"])
+  assert.strictEqual(moved.was, "local-llama")
+  assert.strictEqual(moved.key, "rustingstrata")
+  // nothing to follow when the name did not change
+  assert.strictEqual(Harness.write("pi", moved.text, strata).was, "")
+})
+
+test("pi: its settings follow the provider to its new name", () => {
+  const settings = JSON.stringify({ steeringMode: "all", defaultProvider: "local-llama", defaultModel: "m",
+    modelThinkingLevels: { "local-llama/m": "off", "local-llama/n": "low", "rustingstrata/n": "high", "openai/gpt-x": "high" } })
+  const out = JSON.parse(Harness.follow("pi", settings, "local-llama", "rustingstrata"))
+  assert.strictEqual(out.defaultProvider, "rustingstrata")
+  assert.deepStrictEqual(out.modelThinkingLevels,
+    { "rustingstrata/m": "off", "rustingstrata/n": "high", "openai/gpt-x": "high" })   // the one already there wins
+  assert.strictEqual(out.steeringMode, "all")
+  // nothing names the old provider, or nothing was renamed, or the file is not JSON: left alone
+  assert.strictEqual(Harness.follow("pi", JSON.stringify({ defaultProvider: "openai" }), "local-llama", "rustingstrata"), "")
+  assert.strictEqual(Harness.follow("pi", settings, "", "rustingstrata"), "")
+  assert.strictEqual(Harness.follow("pi", "{ not json", "a", "b"), "")
+  assert.strictEqual(Harness.follow("crush", settings, "local-llama", "rustingstrata"), "")
 })
