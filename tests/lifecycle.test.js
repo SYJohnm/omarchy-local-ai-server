@@ -293,5 +293,5 @@ test("systemoneLaunchArgs drops a flag the companion's build does not list", () 
   assert.ok(ik.includes("--threads"))
   // An unknown build keeps everything, as before.
   const other = Backends.systemoneLaunchArgs("/x/llama-server", "/m.gguf", "127.0.0.1", 8081, "/s", cfg)
-  assert.ok(other.includes("--load-mode"))
+  assert.strictEqual(other[other.indexOf("--load-mode") + 1], "mmap+mlock")   // the companion stays in RAM
 })

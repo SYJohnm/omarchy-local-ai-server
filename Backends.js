@@ -556,8 +556,10 @@ function systemoneLaunchArgs(binary, selectedModel, host, port, slotSaveDir, cfg
     if (has("--cache-type-k")) args.push("--cache-type-k", cfg.cacheTypeK)
   if (!isOverridden("cacheTypeV") && cfg.cacheTypeV)
     if (has("--cache-type-v")) args.push("--cache-type-v", cfg.cacheTypeV)
+  // Kept in RAM: while a large chat model wrote 200 tokens on a 16 GB machine, 400 MB of the
+  // companion were paged out, and its next decision took 10 s (54 000 page faults) instead of 0.4 s.
   if (!isOverridden("loadMode") && cfg.loadMode)
-    if (has("--load-mode")) args.push("--load-mode", cfg.loadMode)
+    if (has("--load-mode")) args.push("--load-mode", cfg.loadMode === "auto" || cfg.loadMode === "mmap" ? "mmap+mlock" : cfg.loadMode)
   if (!isOverridden("threads") && isFinite(cfg.threads) && cfg.threads > 0)
     args.push("--threads", String(cfg.threads))
   if (has("--cpu-moe") && !isOverridden("cpuMoe") && cfg.cpuMoe) args.push("--cpu-moe")
