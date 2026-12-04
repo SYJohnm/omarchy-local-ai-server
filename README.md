@@ -72,6 +72,10 @@ The server runs as your user and only listens on `127.0.0.1` unless you change
 the host; the panel warns when the host is not loopback, because llama-server
 has no API key.
 
+What the panel reads back from that port is bounded in bytes as well as in
+seconds: every reply it keeps in memory stops at 4 MiB (`curl --max-filesize`),
+so something else holding the port cannot stream until the shell runs out.
+
 **Privileges.** The widget never uses `sudo`. Servers are launched as your own
 transient **systemd user** units (`systemd-run --user`), or with `setsid` where
 there is no user session. The one privileged action is **Take over**, which
@@ -358,7 +362,9 @@ None of them is made the harness's default model: pick `local-<port>` there.
 
 The model's name is the one the server answers to (`/v1/models`), the context
 the one it was started with. Nothing else in the file is touched, and the file
-as it was is kept beside it with the suffix `.bak-local-ai`. pi takes one
+as it was is kept beside it with the suffix `.bak-local-ai`. The new text is
+handed to the writer on its standard input, never on a command line, since a
+harness's file can hold API keys; a file created here is private (`0600`). pi takes one
 provider a server; Hermes and dsh have one model, so the last server written
 is the one they use.
 

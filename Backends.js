@@ -308,9 +308,15 @@ function healthUrl(backendId, host, port) {
 // Both backends answer with JSON carrying a field of their own, which nothing
 // else on a port happens to produce. The liveness poll keeps reading the
 // status code alone: by then the server is one we launched.
+// Every curl whose reply is kept in memory carries this. --max-time bounds the
+// seconds, not the bytes: whatever holds the port (another account's process
+// on loopback, or a remote endpoint) could otherwise stream until the shell
+// runs out of memory. curl stops and fails once the body passes it.
+var bodyCap = ["--max-filesize", "4194304"]
+
 function adoptProbeCommand(backendId, host, port) {
-  return ["curl", "-s", "--max-time", "2", "-w", "\n%{http_code}",
-          healthUrl(backendId, host, port)]
+  return ["curl", "-s"].concat(bodyCap, ["--max-time", "2", "-w", "\n%{http_code}",
+          healthUrl(backendId, host, port)])
 }
 
 function isOwnServerReply(backendId, text) {
@@ -968,6 +974,7 @@ if (typeof module !== "undefined") {
     baseUrl: baseUrl,
     healthUrl: healthUrl,
     adoptProbeCommand: adoptProbeCommand,
+    bodyCap: bodyCap,
     isOwnServerReply: isOwnServerReply,
     loadedModelsUrl: loadedModelsUrl,
     tagsUrl: tagsUrl,

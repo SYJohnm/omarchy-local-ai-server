@@ -273,3 +273,10 @@ test("a Strata engine is held until trusted, and blocked by a rewritable compani
   // Before the probe has answered for the front there is no verdict to show.
   assert.equal(Backends.engineGate([], "RustingStrata", RS, []), null)
 })
+
+test("a probe whose reply is kept in memory is capped in bytes, not only in seconds", () => {
+  const cmd = Backends.adoptProbeCommand("llamacpp", "127.0.0.1", 8080);
+  const at = cmd.indexOf("--max-filesize");
+  assert.ok(at > 0 && Number(cmd[at + 1]) > 0, cmd.join(" "));
+  assert.equal(cmd[cmd.length - 1], Backends.healthUrl("llamacpp", "127.0.0.1", 8080));
+});

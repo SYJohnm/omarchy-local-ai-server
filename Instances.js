@@ -343,7 +343,7 @@ var STATS_SCRIPT =
   // utime + stime in clock ticks; the name in parentheses may hold spaces.
   '  cpu=$(awk \'{sub(/.*\\) /,""); print $12+$13}\' /proc/$pid/stat 2>/dev/null)\n' +
   '  vram=-1; [ $has = 1 ] && vram=$(printf "%s\\n" "$gpu" | awk -F", *" -v p=$pid \'$1==p{s+=$2} END{print s+0}\')\n' +
-  '  ctx=$(curl -s -m 1 "http://$host:$port/props" 2>/dev/null | grep -o \'"n_ctx":[0-9]*\' | head -n1 | cut -d: -f2)\n' +
+  '  ctx=$(curl -s --max-filesize 4194304 -m 1 "http://$host:$port/props" 2>/dev/null | grep -o \'"n_ctx":[0-9]*\' | head -n1 | cut -d: -f2)\n' +
   '  size=$(stat -Lc %s -- "$model" 2>/dev/null)\n' +
   '  printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$port" "$pid" "${exe:-?}" "${rss:-0}" "$vram" "${ctx:-0}" "${size:-0}" "${swap:-0}" "${cpu:-0}"\n' +
   'done\n'

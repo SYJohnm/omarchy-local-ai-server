@@ -2254,7 +2254,7 @@ Panel {
     root.harnessJob = { harness: h, index: index, port: snap.port, path: dir + "/" + h.path }
     root.harnessNote = h.label + ": reading…"
     harnessReadProc.command = ["sh", "-c",
-      'curl -s -m 3 "http://$1:$2/v1/models"; printf "\\n\\036\\n"; cat -- "$3" 2>/dev/null',
+      'curl -s --max-filesize 4194304 -m 3 "http://$1:$2/v1/models"; printf "\\n\\036\\n"; cat -- "$3" 2>/dev/null',
       "_", root.host, String(snap.port), root.harnessJob.path]
     harnessReadProc.running = true
   }
@@ -2283,16 +2283,28 @@ Panel {
           return
         }
         job.note = model + " → " + job.harness.label + " (" + result.note + ")"
+        // The file goes in on stdin, never as an argument: a harness's file can
+        // hold API keys, and a command line is readable by every local account.
+        // A file made here is private for the same reason.
+        harnessWriteProc.text = result.text
         harnessWriteProc.command = ["sh", "-c",
-          '[ -e "$1" ] && cp -p -- "$1" "$1.bak-local-ai"; mkdir -p -- "$(dirname -- "$1")" && printf %s "$2" > "$1"',
-          "_", job.path, result.text]
+          'umask 077; [ -e "$1" ] && cp -p -- "$1" "$1.bak-local-ai"; mkdir -p -- "$(dirname -- "$1")" && cat > "$1"',
+          "_", job.path]
         harnessWriteProc.running = true
       }
     }
   }
   Process {
     id: harnessWriteProc
+    property string text: ""
+    stdinEnabled: true
+    onStarted: {
+      write(text)
+      text = ""
+      stdinEnabled = false  // closes the pipe, which is what ends cat
+    }
     onExited: function(code) {
+      stdinEnabled = true
       var job = root.harnessJob
       root.harnessJob = null
       if (!job) return
@@ -4916,7 +4928,7 @@ Panel {
 
         // Enrich with parameter size and quantization when the server happens
         // to be up. Failure is fine -- the list already stands without it.
-        ollamaTags.command = ["curl", "-s", "-m", "2", Backends.tagsUrl(root.host, root.port)]
+        ollamaTags.command = ["curl", "-s"].concat(Backends.bodyCap, ["-m", "2", Backends.tagsUrl(root.host, root.port)])
         ollamaTags.gen = root.scanGen
         ollamaTags.running = false
         ollamaTags.running = true
@@ -6302,9 +6314,9 @@ Panel {
 
   Process {
     id: slotsProc
-    command: ["curl", "-s", "-m", "1",
+    command: ["curl", "-s"].concat(Backends.bodyCap, ["-m", "1",
       Backends.loadedModelsUrl("llamacpp", root.host, root.port)
-        + (root.routerSlotsModel !== "" ? "?model=" + encodeURIComponent(root.routerSlotsModel) : "")]
+        + (root.routerSlotsModel !== "" ? "?model=" + encodeURIComponent(root.routerSlotsModel) : "")])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.handleSlotsResponse(text)
@@ -6323,7 +6335,7 @@ Panel {
 
   Process {
     id: routerProc
-    command: ["curl", "-s", "-m", "2", "http://" + root.host + ":" + root.port + "/v1/models"]
+    command: ["curl", "-s"].concat(Backends.bodyCap, ["-m", "2", "http://" + root.host + ":" + root.port + "/v1/models"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -6393,10 +6405,10 @@ Panel {
     root.lastError = ""
     routerActionProc.action = action
     routerActionProc.model = path
-    routerActionProc.command = ["curl", "-s", "-m", "10", "-X", "POST",
+    routerActionProc.command = ["curl", "-s"].concat(Backends.bodyCap, ["-m", "10", "-X", "POST",
       "http://" + root.host + ":" + root.port + "/models/" + action,
       "-H", "Content-Type: application/json",
-      "-d", JSON.stringify({ model: id })]
+      "-d", JSON.stringify({ model: id })])
     routerActionProc.running = true
     root.handleServerLine("[router] " + action + " requested: " + Model.baseName(path))
     if (action === "load") {
@@ -6440,7 +6452,7 @@ Panel {
 
   Process {
     id: psProc
-    command: ["curl", "-s", "-m", "2", Backends.loadedModelsUrl("ollama", root.host, root.port)]
+    command: ["curl", "-s"].concat(Backends.bodyCap, ["-m", "2", Backends.loadedModelsUrl("ollama", root.host, root.port)])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -7285,7 +7297,7 @@ Panel {
     }
 
     property Process ownSlots: Process {
-      command: ["curl", "-s", "-m", "1", inst.baseUrl + "/slots"]
+      command: ["curl", "-s"].concat(Backends.bodyCap, ["-m", "1", inst.baseUrl + "/slots"])
       stdout: StdioCollector {
         waitForEnd: true
         onStreamFinished: inst.handleSlots(text)
