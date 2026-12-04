@@ -360,6 +360,12 @@ PATH, or their file exists). pi, omp, OpenCode and crush get their file created
 when it is missing; Hermes and dsh are edited, so they need their own first run.
 None of them is made the harness's default model: pick `local-<port>` there.
 
+In pi, a provider already pointing at the server's address is updated in place
+and called after the engine that answers now. If its key is itself an engine's
+name and another engine has taken the port (`llamacpp` for a port RustingStrata
+serves), the entry moves under the right engine's name and the panel says so;
+a key of your own, such as `local-llama`, is kept.
+
 The model's name is the one the server answers to (`/v1/models`), the context
 the one it was started with. Nothing else in the file is touched, and the file
 as it was is kept beside it with the suffix `.bak-local-ai`. The new text is

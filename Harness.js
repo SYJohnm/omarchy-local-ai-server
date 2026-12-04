@@ -118,6 +118,9 @@ function sameUrl(a, b) {
 // pi: models.json, one provider a server. The provider already pointing at
 // this address is updated in place (it keeps its compat block and its key);
 // otherwise one is added under "local-<port>".
+// Provider names that claim an engine.
+var ENGINE_NAMES = ["llamacpp", "llama.cpp", "llama-cpp", "ollama", "rustingstrata", "polystrata"]
+
 function writePi(text, s) {
   var data
   try { data = String(text || "").trim() === "" ? {} : JSON.parse(text) } catch (e) { return { error: "models.json is not valid JSON" } }
@@ -125,11 +128,30 @@ function writePi(text, s) {
   var key = ""
   for (var k in data.providers) if (sameUrl(data.providers[k].baseUrl, s.baseUrl)) { key = k; break }
   var ctx = Number(s.ctx) || 0
+  // A provider called after an engine says which engine answers, so it cannot
+  // keep the name of the one that used to: `llamacpp` for a port RustingStrata
+  // now serves. The entry is carried over under the engine that answers. A name
+  // of the user's own (`local-llama`) names no engine and is left alone: other
+  // tools may know the provider by it.
+  // shortcut: pi's settings.json may still name the old key (default provider,
+  // thinking levels), the note says so; follow it there if this proves common.
+  var was = ""
+  if (key !== "" && s.engine && key !== s.engine && ENGINE_NAMES.indexOf(key) !== -1) {
+    var want = data.providers[s.engine] ? s.engine + "-" + s.port : s.engine
+    if (!data.providers[want]) {
+      var moved = {}
+      for (var o in data.providers) moved[o === key ? want : o] = data.providers[o]
+      data.providers = moved
+      was = key
+      key = want
+    }
+  }
   if (key === "") {
     key = "local-" + s.port
     data.providers[key] = { name: s.label || "Local server", baseUrl: s.baseUrl, api: "openai-completions", apiKey: "local", models: [] }
   }
   var p = data.providers[key]
+  if (s.label) p.name = s.label
   var m = (p.models && p.models[0]) || { reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }
   m.id = s.model
   m.name = s.model
@@ -138,7 +160,8 @@ function writePi(text, s) {
   m.maxTokens = Math.min(Number(m.maxTokens) || 8192, m.contextWindow)
   // One server, one model: a list left from a router would offer names this server does not answer to.
   p.models = [m]
-  return { text: JSON.stringify(data, null, 2) + "\n", note: "provider " + key }
+  return { text: JSON.stringify(data, null, 2) + "\n",
+           note: "provider " + key + (was ? ", was " + was + ": point pi at the new name" : "") }
 }
 
 // Sets `key: value` in a block of YAML lines that share `indent`, between
@@ -186,7 +209,7 @@ function writeDsh(text, s) {
  *
  * @param {string} id      one of LIST's ids
  * @param {string} text    the file as it is now ("" when it does not exist)
- * @param {object} server  { baseUrl, port, model, ctx, label }
+ * @param {object} server  { baseUrl, port, model, ctx, label, engine }
  * @returns {{text: string, note: string}|{error: string}}
  */
 function write(id, text, server) {

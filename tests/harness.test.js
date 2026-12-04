@@ -84,3 +84,33 @@ test("a harness with no file is created only where that is safe", () => {
   for (const h of Harness.LIST) assert.ok(h.bin && h.path, h.id)
   assert.ok(Harness.probeScript().includes("command -v omp"))
 })
+
+test("pi: a provider named after another engine takes the name of the one that answers", () => {
+  const strata = Object.assign({ engine: "rustingstrata" }, server)
+  const before = JSON.stringify({ providers: {
+    first: { baseUrl: "https://a.test/v1" },
+    llamacpp: { name: "llama.cpp", baseUrl: "http://127.0.0.1:8080/v1", apiKey: "k", models: [{ id: "old", reasoning: true }] },
+    last: { baseUrl: "https://b.test/v1" } } })
+  const r = Harness.write("pi", before, strata)
+  const out = JSON.parse(r.text)
+  assert.deepStrictEqual(Object.keys(out.providers), ["first", "rustingstrata", "last"])   // same place, new name
+  assert.strictEqual(out.providers.rustingstrata.name, "RustingStrata")
+  assert.strictEqual(out.providers.rustingstrata.apiKey, "k")                               // carried over
+  assert.strictEqual(out.providers.rustingstrata.models[0].reasoning, true)
+  assert.match(r.note, /was llamacpp/)
+  // written again, nothing moves
+  assert.deepStrictEqual(Object.keys(JSON.parse(Harness.write("pi", r.text, strata).text).providers), ["first", "rustingstrata", "last"])
+
+  // the engine's name already taken by a provider somewhere else: neither is lost
+  const taken = JSON.stringify({ providers: {
+    rustingstrata: { baseUrl: "http://127.0.0.1:9000/v1" }, ollama: { baseUrl: "http://127.0.0.1:8080/v1" } } })
+  const two = JSON.parse(Harness.write("pi", taken, strata).text).providers
+  assert.strictEqual(two.rustingstrata.baseUrl, "http://127.0.0.1:9000/v1")
+  assert.strictEqual(two["rustingstrata-8080"].baseUrl, "http://127.0.0.1:8080/v1")
+
+  // a name of the user's own names no engine: the key stays, only what it is called follows
+  const own = JSON.stringify({ providers: { "local-llama": { name: "Local llama-server", baseUrl: "http://127.0.0.1:8080/v1" } } })
+  const kept = JSON.parse(Harness.write("pi", own, strata).text).providers
+  assert.deepStrictEqual(Object.keys(kept), ["local-llama"])
+  assert.strictEqual(kept["local-llama"].name, "RustingStrata")
+})

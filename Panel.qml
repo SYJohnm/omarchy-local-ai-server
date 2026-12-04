@@ -2274,7 +2274,8 @@ Panel {
           port: job.port,
           model: model,
           ctx: stat ? stat.ctx : 0,
-          label: Backends.get(Instances.backendOf(root.backend, job.index)).label
+          label: Backends.get(Instances.backendOf(root.backend, job.index)).label,
+          engine: Instances.backendOf(root.backend, job.index)
         })
         if (result.error) {
           root.harnessNote = job.harness.label + ": " +
