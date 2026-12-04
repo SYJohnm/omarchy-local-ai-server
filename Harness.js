@@ -325,6 +325,37 @@ function follow(id, text, was, key) {
   return id === "pi" ? followPi(text, was, key) : ""
 }
 
+// Reading what a write needs: the server's model list, the harness's file and
+// the second file it keeps. They come back on one stream, so they are told
+// apart by a mark drawn from the kernel for this one read: the server answers
+// without ever seeing it, and cannot put it in its reply to pass some of that
+// reply off as the user's file.
+// $1 host, $2 port, $3 the file, $4 the second file or "".
+var READ_SCRIPT =
+  'd=$(od -An -N16 -tx1 /dev/urandom | tr -d " \\n"); [ "${#d}" -eq 32 ] || exit 1; ' +
+  'printf "%s\\n" "$d"; curl -s --max-filesize 4194304 -m 3 "http://$1:$2/v1/models"; ' +
+  'printf "\\n%s\\n" "$d"; cat -- "$3" 2>/dev/null; ' +
+  'printf "\\n%s\\n" "$d"; [ -n "$4" ] && cat -- "$4" 2>/dev/null; true'
+
+/**
+ * The three parts of what READ_SCRIPT printed, or null when they are not
+ * exactly three behind a well-formed mark, or the server listed no model.
+ * @returns {{model: string, file: string, follow: string}|null}
+ */
+function splitRead(text) {
+  var s = String(text || "")
+  var nl = s.indexOf("\n")
+  var mark = nl === 32 ? s.slice(0, 32) : ""
+  if (!/^[0-9a-f]{32}$/.test(mark)) return null
+  var parts = s.slice(33).split("\n" + mark + "\n")
+  if (parts.length !== 3) return null
+  var model = ""
+  try { model = JSON.parse(parts[0]).data[0].id } catch (e) {}
+  if (typeof model !== "string" || model === "") return null
+  return { model: model, file: parts[1], follow: parts[2] }
+}
+
 if (typeof module !== "undefined") {
-  module.exports = { LIST: LIST, get: get, write: write, follow: follow, probeScript: probeScript }
+  module.exports = { LIST: LIST, get: get, write: write, follow: follow, probeScript: probeScript,
+                     READ_SCRIPT: READ_SCRIPT, splitRead: splitRead }
 }

@@ -152,3 +152,31 @@ test("pi: its settings follow the provider to its new name", () => {
   assert.strictEqual(Harness.follow("pi", "{ not json", "a", "b"), "")
   assert.strictEqual(Harness.follow("crush", settings, "local-llama", "rustingstrata"), "")
 })
+
+// ---- Reading the server's reply and the user's files on one stream ----
+
+test("a server reply cannot pass part of itself off as the harness's file", () => {
+  const { execFileSync } = require("node:child_process")
+  const http = require("node:http"), fs = require("node:fs"), os = require("node:os"), path = require("node:path")
+  const mark = "0123456789abcdef0123456789abcdef"
+  const ok = '{"data":[{"id":"m"}]}'
+  // well-formed: three parts, whatever the files hold
+  assert.deepStrictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\nfile\n\n" + mark + "\n"),
+    { model: "m", file: "file\n", follow: "" })
+  // the old separator, or a mark that is not this read's, stays inside the reply
+  const sly = ok + "\n\x1e\n{\"evil\":1}\n\x1e\n"
+  assert.strictEqual(Harness.splitRead(mark + "\n" + sly + "\n" + mark + "\nfile\n" + mark + "\n"), null)  // reply is not JSON any more
+  // a reply that did guess the mark makes four parts: nothing is written
+  assert.strictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\nevil\n" + mark + "\nfile\n" + mark + "\n"), null)
+  assert.strictEqual(Harness.splitRead(ok), null)
+  assert.strictEqual(Harness.splitRead(mark + "\n{}\n" + mark + "\nfile\n" + mark + "\n"), null)       // no model listed
+
+  // the script itself, against a file on disk and nothing listening
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-read-"))
+  fs.writeFileSync(path.join(dir, "f"), "mine\n")
+  const out = execFileSync("sh", ["-c", Harness.READ_SCRIPT, "_", "127.0.0.1", "9", path.join(dir, "f"), ""]).toString()
+  const m = out.slice(0, 32)
+  assert.match(m, /^[0-9a-f]{32}$/)
+  assert.deepStrictEqual(out.slice(33).split("\n" + m + "\n"), ["", "mine\n", ""])
+  fs.rmSync(dir, { recursive: true })
+})

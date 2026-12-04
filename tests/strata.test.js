@@ -280,3 +280,35 @@ test("a probe whose reply is kept in memory is capped in bytes, not only in seco
   assert.ok(at > 0 && Number(cmd[at + 1]) > 0, cmd.join(" "));
   assert.equal(cmd[cmd.length - 1], Backends.healthUrl("llamacpp", "127.0.0.1", 8080));
 });
+
+test("a launch stops when its config cannot be written, and never reads the old one", async () => {
+  const { spawnSync } = await import("node:child_process")
+  const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path")
+  const q = s => "'" + String(s).replace(/'/g, "'\\''") + "'"
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-cfg-"))
+  const file = path.join(dir, "run.json")
+  const run = () => spawnSync("sh", ["-c", Backends.writeOrStop(q, "new 100% 'x'", file) + "echo launched"])
+  let r = run()
+  assert.strictEqual(r.stdout.toString(), "launched\n")
+  assert.strictEqual(fs.readFileSync(file, "utf8"), "new 100% 'x'")
+  // the old file is readable, the write cannot happen: no launch
+  fs.writeFileSync(file, "old")
+  fs.chmodSync(dir, 0o500)
+  r = run()
+  fs.chmodSync(dir, 0o700)
+  assert.strictEqual(r.status, 1)
+  assert.strictEqual(r.stdout.toString(), "")
+  assert.strictEqual(fs.readFileSync(file, "utf8"), "old")
+  fs.rmSync(dir, { recursive: true })
+})
+
+test("a build is asked for its flags only once it may be launched", () => {
+  const builds = [{ path: "/a/llama-server", real: "/r/llama-server" },
+                  { path: "/b/llama-server", missing: true, needsApproval: true }]
+  assert.strictEqual(Backends.catalogueAllowed("llamacpp", builds, "/a/llama-server"), true)
+  assert.strictEqual(Backends.catalogueAllowed("llamacpp", builds, "/r/llama-server"), true)
+  assert.strictEqual(Backends.catalogueAllowed("llamacpp", builds, "/b/llama-server"), false)   // held
+  assert.strictEqual(Backends.catalogueAllowed("llamacpp", builds, "/usr/bin/llama-server"), false) // found, never probed
+  assert.strictEqual(Backends.catalogueAllowed("systemone", [], "/a/llama-server"), false)
+  assert.strictEqual(Backends.catalogueAllowed("llamacpp", builds, ""), false)
+})

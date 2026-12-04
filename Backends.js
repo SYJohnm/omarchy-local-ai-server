@@ -792,6 +792,25 @@ function findBuild(builds, path) {
   return null
 }
 
+// Whether `binary` may be run for its --help. A llama.cpp build is run only
+// once it may be launched: until then the sandboxed probe is the one thing
+// that executes it. ollama has no builds list; it is run only as the backend
+// the user selected.
+function catalogueAllowed(backendId, builds, binary) {
+  if (!binary) return false
+  if (backendId === "ollama") return true
+  var build = findBuild(builds, binary)
+  return !!build && build.missing !== true
+}
+
+// Shell for a launch script: write `text` to `path`, or stop. A launch reads
+// the file written just before it, so a write that fails must not leave the
+// previous file to stand in for it. Written beside, then moved over.
+function writeOrStop(quote, text, path) {
+  var tmp = quote(String(path) + ".tmp")
+  return "printf '%s' " + quote(text) + " > " + tmp + " && mv -f -- " + tmp + " " + quote(path) + " || exit 1; "
+}
+
 function buildSupports(build, cacheTypes) {
   // A build that was in a previous scan but is gone now cannot be launched.
   if (!build || build.missing === true) return false
@@ -977,6 +996,8 @@ function procMarker(pluginId, backendId, index) {
 
 if (typeof module !== "undefined") {
   module.exports = {
+    catalogueAllowed: catalogueAllowed,
+    writeOrStop: writeOrStop,
     get: get,
     ids: ids,
     supports: supports,

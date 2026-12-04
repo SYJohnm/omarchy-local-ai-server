@@ -1107,6 +1107,14 @@ Panel {
   function refreshCatalogue() {
     var binary = root.activeBinary
     if (binary === "") { root.paramCatalogue = []; return }
+    // Its --help is the binary running as the user, outside the probe's
+    // sandbox: not before the build may be launched.
+    if (root.backend !== "rustingstrata" && root.backend !== "polystrata" &&
+        !Backends.catalogueAllowed(root.backend, root.llamaBuilds, binary)) {
+      root.paramCatalogue = []
+      root.catalogueLoading = false
+      return
+    }
     // Params.parse only knows llama-server's --help and ollama's environment
     // list. Running these engines' help through it would invent rows, and an
     // invented row that takes a built-in control over is a flag the engine
@@ -2322,9 +2330,7 @@ Panel {
     root.harnessJob = { harness: h, index: index, port: snap.port, path: dir + "/" + h.path,
                         followPath: h.follows ? dir + "/" + h.follows : "" }
     root.harnessNote = h.label + ": reading…"
-    harnessReadProc.command = ["sh", "-c",
-      'curl -s --max-filesize 4194304 -m 3 "http://$1:$2/v1/models"; printf "\\n\\036\\n"; cat -- "$3" 2>/dev/null; printf "\\n\\036\\n"; [ -n "$4" ] && cat -- "$4" 2>/dev/null',
-      "_", root.host, String(snap.port), root.harnessJob.path, root.harnessJob.followPath]
+    harnessReadProc.command = ["sh", "-c", Harness.READ_SCRIPT, "_", root.host, String(snap.port), root.harnessJob.path, root.harnessJob.followPath]
     harnessReadProc.running = true
   }
   Process {
@@ -2335,11 +2341,16 @@ Panel {
         var job = root.harnessJob
         if (!job) return
         // The server's models, the harness's file, and the second file it keeps.
-        var parts = text.split("\n\x1e\n")
-        var model = ""
-        try { model = String(JSON.parse(parts[0]).data[0].id || "") } catch (e) {}
+        // Nothing is written unless all three came back as themselves.
+        var read = Harness.splitRead(text)
+        if (!read) {
+          root.harnessNote = job.harness.label + ": the server's reply could not be read — nothing written"
+          root.harnessJob = null
+          return
+        }
+        var model = read.model
         var stat = root.serverStats[String(job.port)]
-        var result = Harness.write(job.harness.id, parts.length > 1 ? parts[1] : "", {
+        var result = Harness.write(job.harness.id, read.file, {
           baseUrl: "http://" + root.host + ":" + job.port + "/v1",
           port: job.port,
           model: model,
@@ -2359,8 +2370,8 @@ Panel {
         // A file made here is private for the same reason.
         job.writes = [{ path: job.path, text: result.text }]
         // A provider that changed name is named in the harness's second file too.
-        var followed = result.was && job.followPath !== "" && parts.length > 2
-          ? Harness.follow(job.harness.id, parts[2], result.was, result.key) : ""
+        var followed = result.was && job.followPath !== ""
+          ? Harness.follow(job.harness.id, read.follow, result.was, result.key) : ""
         if (followed !== "") job.writes.push({ path: job.followPath, text: followed })
         harnessWriteProc.next()
       }
@@ -3952,7 +3963,11 @@ Panel {
   onExtraModelDirsChanged: root.scheduleSettingsSave()
   onExtraBuildPathsChanged: root.scheduleSettingsSave()
   onDetectedModelDirsChanged: root.scheduleSettingsSave()
-  onLlamaBuildsChanged: root.scheduleSettingsSave()
+  onLlamaBuildsChanged: {
+    root.scheduleSettingsSave()
+    // A build just trusted may now be asked for its flags.
+    if (root.paramCatalogue.length === 0 && !root.catalogueLoading) root.refreshCatalogue()
+  }
 
   Process {
     id: ensureSettingsDirProc
@@ -5549,7 +5564,7 @@ Panel {
         // a % in it (URL-encoded names are common) loses characters to a
         // conversion specifier, and a backslash becomes an escape. The
         // quoting was already correct; the format was not.
-        "printf '%s' " + root.shellQuote(iniText) + " > " + root.shellQuote(root.routerPresetPath) + "; " +
+        Backends.writeOrStop(root.shellQuote, iniText, root.routerPresetPath) +
         cudaEnv + (userEnv !== "" ? userEnv + " " : "") +
         "exec -a " + root.procMarker + " " + rArgs.map(root.shellQuote).join(" ")
     } else if (root.backend === "rustingstrata") {
@@ -5580,8 +5595,8 @@ Panel {
         // printf '%s', not printf '<text>': a model path with a % in it would
         // otherwise lose characters to a conversion specifier. Same reasoning
         // as the router preset above.
-        "printf '%s' " + root.shellQuote(JSON.stringify(polyCfg, null, 1)) +
-        " > " + root.shellQuote(root.polyConfigPath) + "; " +
+        // Or stop: the front must not start on the run config of an earlier launch.
+        Backends.writeOrStop(root.shellQuote, JSON.stringify(polyCfg, null, 1), root.polyConfigPath) +
         "[ -d " + root.shellQuote(polyCfg.tokenizer) + " ] || " +
         tokArgs.map(root.shellQuote).join(" ") + " || exit 1; " +
         (polyEnv !== "" ? polyEnv + " " : "") +
@@ -7086,7 +7101,7 @@ Panel {
         var tokArgs = Backends.polyStrataTokenizerArgs(inst.binary, inst.model, strataCfg.alias)
         script =
           "mkdir -p -m 700 " + root.shellQuote(root.settingsDir) + "; " +
-          "printf '%s' " + root.shellQuote(JSON.stringify(polyCfg, null, 1)) + " > " + root.shellQuote(polyPath) + "; " +
+          Backends.writeOrStop(root.shellQuote, JSON.stringify(polyCfg, null, 1), polyPath) +
           "[ -d " + root.shellQuote(polyCfg.tokenizer) + " ] || " + tokArgs.map(root.shellQuote).join(" ") + " || exit 1; " +
           (userEnv !== "" ? userEnv + " " : "") +
           // Plain exec, as for the first server: Python loses its venv under `exec -a`.
