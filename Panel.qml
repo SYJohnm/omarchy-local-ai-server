@@ -1239,6 +1239,7 @@ Panel {
     portBase: root.port,
     count: root.requestedInstanceCount,
     gaps: root.instanceGaps,
+    engines: root.instanceEngines,
     routerMode: root.routerMode,
     // The companion's port is held back whether or not it is running: a chat
     // instance must not be handed the port the decision model will bind when
@@ -1251,6 +1252,48 @@ Panel {
   // The indices under the count that are not in use: an instance taken out of
   // the middle leaves its number free, and the ones above keep theirs.
   property var instanceGaps: []
+  // The engine each extra instance runs on, by index; llama.cpp when unset.
+  property var instanceEngines: ({})
+  function engineOf(index) { return Instances.backendOf(root.backend, Number(index), root.instanceEngines) }
+  // The engines an extra instance can be given here: the ones this machine has.
+  readonly property var extraEngineChoices: Instances.EXTRA_ENGINES.filter(function(id) {
+    return id === "llamacpp" || (id === "rustingstrata" ? root.strataBinary !== "" : root.polyBinary !== "") })
+  // Only while it is stopped: a unit is named after its engine, so a server
+  // left running under the old name would be one nothing lists any more.
+  function setInstanceEngine(index, id) {
+    var next = {}
+    for (var k in root.instanceEngines) next[k] = root.instanceEngines[k]
+    if (id === "llamacpp") delete next[String(index)]
+    else next[String(index)] = String(id)
+    root.instanceEngines = next
+    root.scheduleSettingsSave()
+  }
+  // What a Strata engine reads, from an instance's own profile (strataTuningCfg
+  // is the same thing from the first server's page).
+  function strataCfgFrom(t, model) {
+    return {
+      contextSize: t.contextSize, threads: t.threads,
+      cacheTypeK: t.cacheTypeK, cacheTypeV: t.cacheTypeV, cacheRam: t.cacheRam,
+      temperature: t.temperature, parallel: t.parallel, expertRam: t.expertRam,
+      alias: String(t.modelAlias || "").trim() || ModelsIni.deriveDefaultAlias(model),
+      mmprojMode: t.mmprojMode,
+      mmproj: t.mmprojMode === "custom" ? expandPath(t.mmprojPath) : expandPath(root.mmprojFor(model)),
+      gpu: Hardware.hasGpu(root.hardware),
+      extraPieces: root.extraArgTokensFor(t.extraArgs),
+      propOverridden: function() { return false }
+    }
+  }
+  // "" when the engine may be launched; otherwise why not.
+  function extraEngineHold(id) {
+    if (id === "llamacpp") return ""
+    var path = id === "rustingstrata" ? root.strataBinary : root.polyBinary
+    var label = Backends.get(id).label
+    if (path === "") return label + " was not found on this machine"
+    for (var i = 0; i < root.engineBuilds.length; i++)
+      if (root.engineBuilds[i].path === path)
+        return root.engineBuilds[i].missing ? label + " is not trusted yet — trust it in Settings › Builds" : ""
+    return "Still checking " + label
+  }
   readonly property var instanceIndices: root.instancePlan.map(function(p) { return p.index })
   function planOf(index) {
     for (var i = 0; i < root.instancePlan.length; i++)
@@ -1385,7 +1428,7 @@ Panel {
   // resolves (InstanceRunner.tuning).
   property int tuningTarget: 0
   readonly property int tuneIndex: root.instanceIndices.indexOf(root.tuningTarget) !== -1 ? root.tuningTarget : 0
-  readonly property string tuneBackend: Instances.backendOf(root.backend, root.tuneIndex)
+  readonly property string tuneBackend: root.engineOf(root.tuneIndex)
   readonly property string tuneModel: String(root.instanceModels[String(root.tuneIndex)] || "")
   readonly property string tuneBuild: String(root.instanceBuilds[String(root.tuneIndex)] || "")
   readonly property var tuneValues:
@@ -2301,8 +2344,8 @@ Panel {
           port: job.port,
           model: model,
           ctx: stat ? stat.ctx : 0,
-          label: Backends.get(Instances.backendOf(root.backend, job.index)).label,
-          engine: Instances.backendOf(root.backend, job.index)
+          label: Backends.get(root.engineOf(job.index)).label,
+          engine: root.engineOf(job.index)
         })
         if (result.error) {
           root.harnessNote = job.harness.label + ": " +
@@ -2720,7 +2763,7 @@ Panel {
     var s = snap || {}
     var isDecision = Number(s.index) === -1
     var index = Math.max(0, Number(s.index) || 0)
-    var backendId = isDecision ? "llamacpp" : Instances.backendOf(root.backend, index)
+    var backendId = isDecision ? "llamacpp" : root.engineOf(index)
     var model = String(s.model || "")
     var ngl = !Backends.supports(backendId, "ngl") ? ""
       : isDecision ? root.decisionTuning.gpuLayers
@@ -3482,6 +3525,11 @@ Panel {
         root.instanceModels = im
       }
       if (Array.isArray(parsed.instanceGaps)) root.instanceGaps = parsed.instanceGaps.map(Number)
+      if (parsed.instanceEngines && typeof parsed.instanceEngines === "object") {
+        var ie = {}
+        for (var ek in parsed.instanceEngines) ie[String(ek)] = String(parsed.instanceEngines[ek])
+        root.instanceEngines = ie
+      }
       if (parsed.instanceBuilds && typeof parsed.instanceBuilds === "object") {
         var ib = {}
         for (var bkk in parsed.instanceBuilds) ib[String(bkk)] = String(parsed.instanceBuilds[bkk])
@@ -3704,7 +3752,7 @@ Panel {
       backend: root.backend,
       host: root.host, backendPorts: root.backendPorts,
       instanceModels: root.instanceModels, instanceBuilds: root.instanceBuilds,
-      instanceGaps: root.instanceGaps,
+      instanceGaps: root.instanceGaps, instanceEngines: root.instanceEngines,
       decisionEnabled: root.decisionEnabled, systemoneBuild: root.systemoneBuild,
       gpuLayers: root.gpuLayers, threads: root.threads,
       contextSize: root.contextSize, batchSize: root.batchSize, ubatchSize: root.ubatchSize,
@@ -6839,8 +6887,9 @@ Panel {
     // launch / adopt / watch lifecycle underneath is shared.
     property string role: "chat"
     readonly property bool decision: inst.role === "decision"
-    // An extra instance is a llama.cpp server whatever the first server runs on (Instances.backendOf).
-    readonly property string backendId: inst.decision ? "systemone" : Instances.backendOf(root.backend, inst.idx)
+    // An extra instance runs on the engine chosen for it, llama.cpp by default.
+    readonly property string backendId: inst.decision ? "systemone" : root.engineOf(inst.idx)
+    readonly property bool strata: inst.backendId === "rustingstrata" || inst.backendId === "polystrata"
     // Where this runner publishes its state. A name rather than an index for
     // the companion: it is not one of the chat instances.
     readonly property string stateKey: inst.decision ? "decision" : String(inst.idx)
@@ -6870,6 +6919,8 @@ Panel {
                            : root.autoBuild)
     readonly property string binary: inst.decision
       ? root.activeSystemoneBinary
+      : inst.backendId === "rustingstrata" ? root.strataBinary
+      : inst.backendId === "polystrata" ? root.polyBinary
       : (inst.resolvedBuild && inst.resolvedBuild.real ? inst.resolvedBuild.real : root.launchLlamaBinary)
     // The model's own resolved profile, which is what makes a runner tuned
     // rather than launched on defaults. Keyed by its own backend, so the
@@ -6882,7 +6933,8 @@ Panel {
     readonly property bool launchable: inst.decision
       ? (inst.model !== "" && inst.binary !== "" && inst.port > 0 && root.hasSystemdRun)
       : (Instances.supportsMultiple(root.backend, root.routerMode) &&
-         inst.model !== "" && inst.binary !== "" && inst.port > 0 && root.hasSystemdRun)
+         inst.model !== "" && inst.binary !== "" && inst.port > 0 && root.hasSystemdRun &&
+         root.extraEngineHold(inst.backendId) === "")
 
     property bool running: false
     property bool starting: false
@@ -6926,7 +6978,7 @@ Panel {
       ppPercent: inst.ppPercent,
       ppTokensPerSec: inst.ppTokensPerSec,
       model: inst.runningModel !== "" ? inst.runningModel : inst.model,
-      build: Backends.buildLabel(inst.resolvedBuild),
+      build: inst.strata ? "" : Backends.buildLabel(inst.resolvedBuild),
       lastError: inst.lastError,
       canStop: inst.running && inst.ownsUnit,
       launchable: inst.launchable,
@@ -6964,6 +7016,8 @@ Panel {
         return
       }
       if (inst.port <= 0) { inst.lastError = "No usable port for " + inst.title; return }
+      var hold = inst.decision ? "" : root.extraEngineHold(inst.backendId)
+      if (hold !== "") { inst.lastError = hold; return }
       inst.lastError = ""
       inst.failed = false
       inst.healthFailures = 0
@@ -7015,6 +7069,29 @@ Panel {
         "mkdir -p -m 700 " + root.shellQuote(dir) + "; chmod 700 " + root.shellQuote(dir) + "; " +
         cudaEnv + (userEnv !== "" ? userEnv + " " : "") +
         "exec -a " + inst.procMarker + " " + args.map(root.shellQuote).join(" ")
+      // The Strata engines, launched the way the first server launches them
+      // (buildBackendScript), from this instance's own profile.
+      var strataCfg = inst.strata ? root.strataCfgFrom(inst.tuning, inst.model) : null
+      if (inst.backendId === "rustingstrata") {
+        var rsArgs = Backends.rustingStrataLaunchArgs(inst.binary, inst.model, root.host, inst.port, strataCfg)
+        script = (userEnv !== "" ? userEnv + " " : "") +
+          "exec -a " + inst.procMarker + " " + rsArgs.map(root.shellQuote).join(" ")
+      } else if (inst.backendId === "polystrata") {
+        strataCfg.script = inst.binary
+        strataCfg.model = inst.model
+        strataCfg.port = inst.port
+        var polyCfg = Backends.polyStrataRunConfig(strataCfg)
+        // A run config of its own: the first server's is rewritten at each of its starts.
+        var polyPath = root.settingsDir + "polystrata-" + inst.idx + ".json"
+        var tokArgs = Backends.polyStrataTokenizerArgs(inst.binary, inst.model, strataCfg.alias)
+        script =
+          "mkdir -p -m 700 " + root.shellQuote(root.settingsDir) + "; " +
+          "printf '%s' " + root.shellQuote(JSON.stringify(polyCfg, null, 1)) + " > " + root.shellQuote(polyPath) + "; " +
+          "[ -d " + root.shellQuote(polyCfg.tokenizer) + " ] || " + tokArgs.map(root.shellQuote).join(" ") + " || exit 1; " +
+          (userEnv !== "" ? userEnv + " " : "") +
+          // Plain exec, as for the first server: Python loses its venv under `exec -a`.
+          "exec " + Backends.polyStrataLaunchArgs(inst.binary, root.host, inst.port, polyPath).map(root.shellQuote).join(" ")
+      }
       inst.ownBaseline.running = false
       inst.ownBaseline.running = true
       inst.ownLaunch.command = Backends.detachedCommand(root.hasSystemdRun, inst.unitName, script)
@@ -7713,7 +7790,7 @@ Panel {
             }
             PanelText {
               text: briefRow.index >= root.instanceStates.length ? "System One"
-                : Backends.get(Instances.backendOf(root.backend, briefRow.index)).label
+                : Backends.get(root.engineOf(briefRow.index)).label
               font.bold: true
             }
             Leader {}
@@ -9168,7 +9245,7 @@ Panel {
                   readonly property bool pending:
                     !!instRow.snap.starting || !!instRow.snap.stopping
                   readonly property string modelPath: String(instRow.snap.model || "")
-                  readonly property string backendId: Instances.backendOf(root.backend, instRow.index)
+                  readonly property string backendId: root.engineOf(instRow.index)
 
                   number: root.multiInstance ? String(instRow.index) : ""
                   engineFallback: Backends.get(instRow.backendId).label
@@ -9180,6 +9257,19 @@ Panel {
                           ? Model.shortName(root.runningModel) : "no model loaded yet")
                         : "Router mode (models.ini)")
                     : (instRow.modelPath !== "" ? Model.shortName(instRow.modelPath) : "No model selected")
+
+                  // The engine this instance runs on, while it is stopped.
+                  SearchableDropdown {
+                    Layout.fillWidth: true
+                    visible: !instRow.isPrimary && !instRow.up && root.extraEngineChoices.length > 1
+                    showLabel: false
+                    enabled: !instRow.pending
+                    opacity: enabled ? 1.0 : 0.5
+                    options: root.extraEngineChoices.map(function(id) {
+                      return { value: id, label: "Engine · " + Backends.get(id).label } })
+                    value: instRow.backendId
+                    onChanged: function(v) { root.setInstanceEngine(instRow.index, v) }
+                  }
 
                   SearchableDropdown {
                     Layout.fillWidth: true
@@ -9713,7 +9803,7 @@ Panel {
                   required property int modelData
                   readonly property int index: modelData
                   current: index === root.tuneIndex
-                  text: index + " · " + Backends.get(Instances.backendOf(root.backend, index)).label
+                  text: index + " · " + Backends.get(root.engineOf(index)).label
                   onClicked: root.tuningTarget = index
                 }
               }

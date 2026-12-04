@@ -57,12 +57,20 @@ function supportsMultiple(backendId, routerMode) {
 // work (a sub-agent on the CPU) next to the big one the Strata engine carries.
 var STRATA = ["rustingstrata", "polystrata"]
 
+// The engines an extra instance can run on. ollama is not one: it is a single
+// daemon over one model store, and a second one on another port would serve
+// that same store.
+var EXTRA_ENGINES = ["llamacpp", "rustingstrata", "polystrata"]
+
 /**
- * The backend an index runs on: the selected one for the first server, and
- * llama.cpp for every extra instance whatever the first one is.
+ * The backend an index runs on: the selected one for the first server; for an
+ * extra instance the engine chosen for it (`engines`, keyed by index), and
+ * llama.cpp when none is.
  */
-function backendOf(backendId, index) {
-  return index > 0 ? "llamacpp" : String(backendId)
+function backendOf(backendId, index, engines) {
+  if (!(index > 0)) return String(backendId)
+  var chosen = engines ? String(engines[String(index)] || "") : ""
+  return EXTRA_ENGINES.indexOf(chosen) !== -1 ? chosen : "llamacpp"
 }
 
 /**
@@ -139,8 +147,8 @@ function plan(input) {
     out.push({
       index: i,
       port: port,
-      unitName: unitName(cfg.pluginId, backendOf(cfg.backendId, i), i),
-      procMarker: procMarker(cfg.pluginId, backendOf(cfg.backendId, i), i),
+      unitName: unitName(cfg.pluginId, backendOf(cfg.backendId, i, cfg.engines), i),
+      procMarker: procMarker(cfg.pluginId, backendOf(cfg.backendId, i, cfg.engines), i),
       primary: i === 0
     })
   }
@@ -226,7 +234,10 @@ function staleUnits(input) {
   var out = []
   for (var i = 1; i < max; i++)
     if (i >= from || gaps.indexOf(i) !== -1)
-      out.push(unitName(cfg.pluginId, backendOf(cfg.backendId, i), i))
+      // A unit carries its engine's name, and what the index ran on before it
+      // went is not known here: every engine it could have been.
+      for (var e = 0; e < EXTRA_ENGINES.length; e++)
+        out.push(unitName(cfg.pluginId, EXTRA_ENGINES[e], i))
   return out
 }
 
@@ -553,6 +564,7 @@ if (typeof module !== "undefined") {
     RATE_LINGER_MS: RATE_LINGER_MS,
     supportsMultiple: supportsMultiple,
     backendOf: backendOf,
+    EXTRA_ENGINES: EXTRA_ENGINES,
     clampCount: clampCount,
     portFor: portFor,
     plan: plan,

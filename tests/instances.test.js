@@ -280,9 +280,14 @@ test("the indices a lowered count dropped are named for a sweep", () => {
   const units = Instances.staleUnits({
     pluginId: PLUGIN, backendId: "llamacpp", count: 2, unitName: Backends.unitName, max: 4
   })
+  // whatever engine the index ran on: its unit carries that engine's name
   assert.deepStrictEqual(units, [
     "io-github-syjohnm-local-ai-server-llamacpp-2",
-    "io-github-syjohnm-local-ai-server-llamacpp-3"
+    "io-github-syjohnm-local-ai-server-rustingstrata-2",
+    "io-github-syjohnm-local-ai-server-polystrata-2",
+    "io-github-syjohnm-local-ai-server-llamacpp-3",
+    "io-github-syjohnm-local-ai-server-rustingstrata-3",
+    "io-github-syjohnm-local-ai-server-polystrata-3"
   ])
 })
 
@@ -429,5 +434,19 @@ test("adding uses the lowest free number before making a new one", () => {
 test("the unit of an index taken out is swept like one above the count", () => {
   const units = Instances.staleUnits({ pluginId: "p", backendId: "llamacpp", count: 3, gaps: [1], max: 5,
     unitName: (id, b, i) => "u-" + i })
-  assert.deepStrictEqual(units, ["u-1", "u-3", "u-4"])
+  assert.deepStrictEqual([...new Set(units)], ["u-1", "u-3", "u-4"])
+})
+
+test("an extra instance runs on the engine chosen for it, llama.cpp when none is", () => {
+  const engines = { "1": "rustingstrata", "2": "ollama", "3": "polystrata" }
+  assert.strictEqual(Instances.backendOf("llamacpp", 0, engines), "llamacpp")      // the first server is not theirs to set
+  assert.strictEqual(Instances.backendOf("llamacpp", 1, engines), "rustingstrata")
+  assert.strictEqual(Instances.backendOf("llamacpp", 2, engines), "llamacpp")      // ollama is one daemon
+  assert.strictEqual(Instances.backendOf("rustingstrata", 3, engines), "polystrata")
+  assert.strictEqual(Instances.backendOf("rustingstrata", 4, engines), "llamacpp")
+  assert.strictEqual(Instances.backendOf("rustingstrata", 1), "llamacpp")
+  // and its unit says so
+  const out = Instances.plan({ pluginId: PLUGIN, backendId: "llamacpp", portBase: 8080, count: 2, engines,
+    unitName: Backends.unitName, procMarker: Backends.procMarker })
+  assert.strictEqual(out[1].unitName, "io-github-syjohnm-local-ai-server-rustingstrata-1")
 })

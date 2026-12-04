@@ -334,7 +334,14 @@ read is a single event and the furthest-along one is reported instead.
 A model already assigned to another index is not offered again — two servers on
 one model would hold the weights twice and write the same prompt-cache files.
 
-llama.cpp only, and a single instance in **router mode**, where one process
+An extra instance runs on llama.cpp unless another engine is chosen on its
+sheet while it is stopped: RustingStrata or PolyStrata, when the machine has
+them and their build is trusted. It is launched as the first server would be,
+from its model's own profile, in a unit named after its engine. ollama is not
+offered: it is one daemon over one model store. Two large models still have to
+fit on the card together.
+
+A single instance in llama.cpp's **router mode**, where one process
 already answers for every model in `models.ini`. Extra instances also need a
 systemd user session: the `setsid` fallback has no unit to adopt or watch, so
 with several servers there would be no honest way to report their state.
