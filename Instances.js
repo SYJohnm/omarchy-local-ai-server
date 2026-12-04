@@ -125,8 +125,12 @@ function plan(input) {
   var count = clampCount(cfg.count, cfg.backendId, cfg.routerMode)
   var unitName = typeof cfg.unitName === "function" ? cfg.unitName : function() { return "" }
   var procMarker = typeof cfg.procMarker === "function" ? cfg.procMarker : function() { return "" }
+  var gaps = cleanGaps(cfg.gaps, count)
   var out = []
   for (var i = 0; i < count; i++) {
+    // An index taken out from the middle: the ones above it keep their own
+    // number, and with it their port and their unit.
+    if (gaps.indexOf(i) !== -1) continue
     var port = portFor(cfg.portBase, i, cfg.reserved)
     // Index 0 is the panel's own server; it is listed even if the port is
     // unusable so the page can show why, but a surplus index with no port is
@@ -141,6 +145,53 @@ function plan(input) {
     })
   }
   return out
+}
+
+// ---- Taking one instance out, whichever it is ----
+//
+// The count alone can only drop the last index. An instance is its index --
+// that is where its port and its unit come from -- so taking one out of the
+// middle must not renumber the ones above it: their servers would have to be
+// restarted on other ports, and whatever calls them would be calling someone
+// else. `gaps` are the indices below the count that are not in use.
+
+/** The gaps that mean something under `count`: whole, unique, in 1..count-1, sorted. */
+function cleanGaps(gaps, count) {
+  var out = []
+  var list = Array.isArray(gaps) ? gaps : []
+  for (var i = 0; i < list.length; i++) {
+    var n = Number(list[i])
+    if (n === Math.floor(n) && n >= 1 && n < count && out.indexOf(n) === -1) out.push(n)
+  }
+  return out.sort(function(a, b) { return a - b })
+}
+
+/**
+ * The count and gaps once `index` is taken out. The first server cannot be.
+ * Taking out the top index lowers the count, past any gap left under it.
+ * @returns {{count: number, gaps: number[]}}
+ */
+function withoutIndex(count, gaps, index) {
+  var c = Math.max(1, parseInt(count, 10) || 1)
+  var g = cleanGaps(gaps, c)
+  var n = Number(index)
+  if (!(n >= 1 && n < c) || g.indexOf(n) !== -1) return { count: c, gaps: g }
+  g.push(n)
+  while (c > 1 && g.indexOf(c - 1) !== -1) { g.splice(g.indexOf(c - 1), 1); c-- }
+  return { count: c, gaps: cleanGaps(g, c) }
+}
+
+/**
+ * The count and gaps with one more instance: the lowest free index is used
+ * again before a new one is made. `index` is -1 when there is no room.
+ * @returns {{count: number, gaps: number[], index: number}}
+ */
+function withAdded(count, gaps) {
+  var c = Math.max(1, parseInt(count, 10) || 1)
+  var g = cleanGaps(gaps, c)
+  if (g.length > 0) return { count: c, gaps: g.slice(1), index: g[0] }
+  if (c >= MAX_INSTANCES) return { count: c, gaps: g, index: -1 }
+  return { count: c + 1, gaps: g, index: c }
 }
 
 /**
@@ -161,6 +212,7 @@ function plan(input) {
  * @param {number} input.count      the current instance count
  * @param {function} input.unitName Backends.unitName
  * @param {number} [input.max]
+ * @param {number[]} [input.gaps]   indices under the count that are not in use
  * @returns {string[]}
  */
 function staleUnits(input) {
@@ -170,9 +222,11 @@ function staleUnits(input) {
   var from = parseInt(cfg.count, 10)
   if (!isFinite(from) || from < 1) from = 1
   var max = isFinite(cfg.max) && cfg.max > 0 ? cfg.max : MAX_INSTANCES
+  var gaps = cleanGaps(cfg.gaps, from)
   var out = []
-  for (var i = Math.max(1, from); i < max; i++)
-    out.push(unitName(cfg.pluginId, backendOf(cfg.backendId, i), i))
+  for (var i = 1; i < max; i++)
+    if (i >= from || gaps.indexOf(i) !== -1)
+      out.push(unitName(cfg.pluginId, backendOf(cfg.backendId, i), i))
   return out
 }
 
@@ -503,6 +557,9 @@ if (typeof module !== "undefined") {
     portFor: portFor,
     plan: plan,
     staleUnits: staleUnits,
+    cleanGaps: cleanGaps,
+    withoutIndex: withoutIndex,
+    withAdded: withAdded,
     healthVerdict: healthVerdict,
     rateAfterIdle: rateAfterIdle,
     stateLabel: stateLabel,

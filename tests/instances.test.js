@@ -394,3 +394,40 @@ test("a server's processor use is the ticks spent between two samples", () => {
   assert.strictEqual(Instances.cpuShare(null, b, 5000, 16), -1)
   assert.strictEqual(Instances.cpuShare({ pid: 9, cpuTicks: 0 }, b, 5000, 16), -1)   // another process
 })
+
+// ---- Taking one instance out, whichever it is ----
+
+test("an instance taken out of the middle leaves the ones above their number and port", () => {
+  const all = Instances.plan({ pluginId: "p", backendId: "llamacpp", portBase: 8080, count: 4, reserved: [8081],
+    unitName: (id, b, i) => "u-" + b + "-" + i, procMarker: () => "m" })
+  const cut = Instances.plan({ pluginId: "p", backendId: "llamacpp", portBase: 8080, count: 4, gaps: [1], reserved: [8081],
+    unitName: (id, b, i) => "u-" + b + "-" + i, procMarker: () => "m" })
+  assert.deepStrictEqual(cut.map(p => p.index), [0, 2, 3])
+  for (const p of cut) assert.deepStrictEqual(p, all[p.index])   // same port, same unit as before
+})
+
+test("removing: the top index lowers the count, any other one leaves a gap", () => {
+  assert.deepStrictEqual(Instances.withoutIndex(4, [], 3), { count: 3, gaps: [] })
+  assert.deepStrictEqual(Instances.withoutIndex(4, [], 1), { count: 4, gaps: [1] })
+  // the top one goes, and the gap under it goes with it
+  assert.deepStrictEqual(Instances.withoutIndex(4, [2], 3), { count: 2, gaps: [] })
+  assert.deepStrictEqual(Instances.withoutIndex(3, [1], 2), { count: 1, gaps: [] })
+  // the first server, an index that is not there, one already out: nothing changes
+  assert.deepStrictEqual(Instances.withoutIndex(3, [], 0), { count: 3, gaps: [] })
+  assert.deepStrictEqual(Instances.withoutIndex(3, [], 7), { count: 3, gaps: [] })
+  assert.deepStrictEqual(Instances.withoutIndex(3, [1], 1), { count: 3, gaps: [1] })
+})
+
+test("adding uses the lowest free number before making a new one", () => {
+  assert.deepStrictEqual(Instances.withAdded(4, [2, 1]), { count: 4, gaps: [2], index: 1 })
+  assert.deepStrictEqual(Instances.withAdded(2, []), { count: 3, gaps: [], index: 2 })
+  assert.strictEqual(Instances.withAdded(Instances.MAX_INSTANCES, []).index, -1)
+  // gaps that mean nothing under the count are dropped
+  assert.deepStrictEqual(Instances.cleanGaps([0, 5, 2, 2, "x", 1.5], 4), [2])
+})
+
+test("the unit of an index taken out is swept like one above the count", () => {
+  const units = Instances.staleUnits({ pluginId: "p", backendId: "llamacpp", count: 3, gaps: [1], max: 5,
+    unitName: (id, b, i) => "u-" + i })
+  assert.deepStrictEqual(units, ["u-1", "u-3", "u-4"])
+})

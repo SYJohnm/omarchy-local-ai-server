@@ -341,6 +341,12 @@ with several servers there would be no honest way to report their state.
 Lowering the number stops the instances above it, including ones left running
 by a previous session.
 
+**Remove** on an instance's sheet takes that one out, whichever it is. The
+others keep their number, and with it their port and their unit: removing
+instance 1 leaves instance 2 on the port it had, so nothing that calls it has
+to be told. **+** uses a freed number again before making a new one, and the
+model and build that number had are still there.
+
 ## Pointing an agent harness at a server
 
 Without a router a server is one port and one model. **Profile ›** on a running

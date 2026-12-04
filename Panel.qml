@@ -1238,6 +1238,7 @@ Panel {
     backendId: root.backend,
     portBase: root.port,
     count: root.requestedInstanceCount,
+    gaps: root.instanceGaps,
     routerMode: root.routerMode,
     // The companion's port is held back whether or not it is running: a chat
     // instance must not be handed the port the decision model will bind when
@@ -1247,6 +1248,30 @@ Panel {
     procMarker: Backends.procMarker
   })
   readonly property int instanceCount: root.instancePlan.length
+  // The indices under the count that are not in use: an instance taken out of
+  // the middle leaves its number free, and the ones above keep theirs.
+  property var instanceGaps: []
+  readonly property var instanceIndices: root.instancePlan.map(function(p) { return p.index })
+  function planOf(index) {
+    for (var i = 0; i < root.instancePlan.length; i++)
+      if (root.instancePlan[i].index === Number(index)) return root.instancePlan[i]
+    return null
+  }
+  function addInstance() {
+    var next = Instances.withAdded(root.requestedInstanceCount, root.instanceGaps)
+    if (next.index === -1) return
+    root.instanceGaps = next.gaps
+    root.scheduleSettingsSave()
+    if (next.count !== root.requestedInstanceCount) root.setWidgetSetting("instanceCount", next.count)
+  }
+  // Its server goes down with its runner (extraInstances.onObjectRemoved); the
+  // model and build it had stay on its number, for when it is added again.
+  function removeInstance(index) {
+    var next = Instances.withoutIndex(root.requestedInstanceCount, root.instanceGaps, index)
+    root.instanceGaps = next.gaps
+    root.scheduleSettingsSave()
+    if (next.count !== root.requestedInstanceCount) root.setWidgetSetting("instanceCount", next.count)
+  }
 
   // Which model and which build each index above 0 serves, keyed by index as
   // a string so the map survives JSON. The primary keeps using the Model and
@@ -1359,7 +1384,7 @@ Panel {
   // profile and write single fields back to it, which is what its next start
   // resolves (InstanceRunner.tuning).
   property int tuningTarget: 0
-  readonly property int tuneIndex: root.tuningTarget < root.instanceCount ? root.tuningTarget : 0
+  readonly property int tuneIndex: root.instanceIndices.indexOf(root.tuningTarget) !== -1 ? root.tuningTarget : 0
   readonly property string tuneBackend: Instances.backendOf(root.backend, root.tuneIndex)
   readonly property string tuneModel: String(root.instanceModels[String(root.tuneIndex)] || "")
   readonly property string tuneBuild: String(root.instanceBuilds[String(root.tuneIndex)] || "")
@@ -1453,7 +1478,7 @@ Panel {
     if (index !== 0 && String(path) === String(root.launchModel)) return 0
     for (var k in root.instanceModels) {
       if (Number(k) === Number(index)) continue
-      if (Number(k) >= root.instanceCount) continue
+      if (root.instanceIndices.indexOf(Number(k)) === -1) continue
       if (String(root.instanceModels[k]) === String(path)) return Number(k)
     }
     return -1
@@ -1518,7 +1543,7 @@ Panel {
   // named key is not in it; the bar adds it in separately.
   readonly property var instanceStates: {
     var out = []
-    for (var i = 0; i < root.instanceCount; i++) out.push(root.instanceState(i))
+    for (var i = 0; i < root.instanceIndices.length; i++) out.push(root.instanceState(root.instanceIndices[i]))
     return out
   }
   // Everything this widget is running, for the bar's one number.
@@ -1533,7 +1558,7 @@ Panel {
     if (Number(index) === 0) return root.primaryInstance
     var published = root.extraSnapshots[String(index)]
     if (published) return published
-    var identity = root.instancePlan[Number(index)] || null
+    var identity = root.planOf(index)
     return {
       index: Number(index),
       port: identity ? identity.port : 0,
@@ -3456,6 +3481,7 @@ Panel {
         for (var mk in parsed.instanceModels) im[String(mk)] = String(parsed.instanceModels[mk])
         root.instanceModels = im
       }
+      if (Array.isArray(parsed.instanceGaps)) root.instanceGaps = parsed.instanceGaps.map(Number)
       if (parsed.instanceBuilds && typeof parsed.instanceBuilds === "object") {
         var ib = {}
         for (var bkk in parsed.instanceBuilds) ib[String(bkk)] = String(parsed.instanceBuilds[bkk])
@@ -3678,6 +3704,7 @@ Panel {
       backend: root.backend,
       host: root.host, backendPorts: root.backendPorts,
       instanceModels: root.instanceModels, instanceBuilds: root.instanceBuilds,
+      instanceGaps: root.instanceGaps,
       decisionEnabled: root.decisionEnabled, systemoneBuild: root.systemoneBuild,
       gpuLayers: root.gpuLayers, threads: root.threads,
       contextSize: root.contextSize, batchSize: root.batchSize, ubatchSize: root.ubatchSize,
@@ -5644,8 +5671,8 @@ Panel {
   // runners come from Instantiators, which a property binding does not track.
   function logSources() {
     var out = [{ title: "Log", unit: root.activeUnitName, owns: root.ownsUnit }]
-    for (var i = 1; i < root.instanceCount; i++) {
-      var r = root.runnerFor(i)
+    for (var n = 1; n < root.instanceIndices.length; n++) {
+      var r = root.runnerFor(root.instanceIndices[n])
       if (r && r.unitName !== "") out.push({ title: r.title, unit: r.unitName, owns: true })
     }
     var d = root.decisionRunner()
@@ -6819,7 +6846,7 @@ Panel {
     readonly property string stateKey: inst.decision ? "decision" : String(inst.idx)
     readonly property string title: inst.decision ? "Decision model" : "Instance " + inst.idx
 
-    readonly property var identity: inst.decision ? null : (root.instancePlan[inst.idx] || null)
+    readonly property var identity: inst.decision ? null : root.planOf(inst.idx)
     readonly property int port: inst.decision
       ? (parseInt(root.systemonePort, 10) || 0)
       : (inst.identity ? inst.identity.port : 0)
@@ -7474,7 +7501,8 @@ Panel {
     var units = Instances.staleUnits({
       pluginId: root.moduleName,
       backendId: root.backend,
-      count: root.instanceCount,
+      count: root.requestedInstanceCount,
+      gaps: root.instanceGaps,
       unitName: Backends.unitName
     })
     if (units.length === 0) return
@@ -7498,8 +7526,8 @@ Panel {
 
   Instantiator {
     id: extraInstances
-    model: Math.max(0, root.instanceCount - 1)
-    delegate: InstanceRunner { idx: index + 1 }
+    model: root.instanceIndices.slice(1)
+    delegate: InstanceRunner { required property int modelData; idx: modelData }
     // The server an index was running holds VRAM and a port, and once the
     // index is gone nothing would list it again -- so it goes down with the
     // runner. shutdownForRemoval only hands the stop to execDetached, which
@@ -7509,7 +7537,7 @@ Panel {
     // an instance stopped the ones already running). A rebuilt runner adopts
     // its server again.
     onObjectRemoved: function(index, object) {
-      if (object && object.idx >= root.instanceCount) object.shutdownForRemoval()
+      if (object && root.instanceIndices.indexOf(object.idx) === -1) object.shutdownForRemoval()
     }
   }
 
@@ -9094,8 +9122,9 @@ Panel {
                   visible: root.canAddInstances
                   text: "−"
                   able: root.instanceCount > 1
-                  tooltipText: "Remove the last instance — its server is stopped"
-                  onClicked: root.setWidgetSetting("instanceCount", root.instanceCount - 1)
+                  tooltipText: "Remove the last instance — its server is stopped. " +
+                               "Remove on a sheet takes that one out and leaves the others their ports."
+                  onClicked: root.removeInstance(root.instanceIndices[root.instanceIndices.length - 1])
                 }
                 PanelText {
                   visible: root.canAddInstances
@@ -9109,7 +9138,7 @@ Panel {
                   text: "+"
                   able: root.instanceCount < Instances.MAX_INSTANCES
                   tooltipText: "Add an instance: its own port, model and build"
-                  onClicked: root.setWidgetSetting("instanceCount", root.instanceCount + 1)
+                  onClicked: root.addInstance()
                 }
                 PanelToolTip {
                   visible: instanceCountHover.hovered
@@ -9126,11 +9155,14 @@ Panel {
               // row's bindings still follow the state; only the delegates
               // stay put.
               Repeater {
-                model: root.instanceCount
+                model: root.instanceIndices
 
                 delegate: ServerSheet {
                   id: instRow
-                  required property int index
+                  // The instance's own number, which is not its place in the
+                  // list once one below it has been taken out.
+                  required property int modelData
+                  readonly property int index: instRow.modelData
                   snap: root.instanceState(instRow.index)
                   readonly property bool isPrimary: !!instRow.snap.primary
                   readonly property bool pending:
@@ -9222,6 +9254,11 @@ Panel {
                     Layout.fillWidth: true
                     spacing: Style.space(6)
 
+                    TextAction {
+                      visible: !instRow.isPrimary && !instRow.pending
+                      text: "Remove"
+                      onClicked: root.removeInstance(instRow.index)
+                    }
                     TextAction {
                       visible: instRow.up
                       text: "Profile ›"
@@ -9671,9 +9708,10 @@ Panel {
               spacing: Style.space(4)
 
               Repeater {
-                model: root.instanceCount
+                model: root.instanceIndices
                 delegate: IndexTab {
-                  required property int index
+                  required property int modelData
+                  readonly property int index: modelData
                   current: index === root.tuneIndex
                   text: index + " · " + Backends.get(Instances.backendOf(root.backend, index)).label
                   onClicked: root.tuningTarget = index
