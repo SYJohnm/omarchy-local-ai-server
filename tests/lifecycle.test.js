@@ -276,6 +276,15 @@ test("buildLabel names fork, short commit, date and GPU", () => {
     "llama.cpp (system package) · CPU")
 })
 
+test("systemoneLaunchArgs gives the companion a physical batch of 1024 unless extra args set one", () => {
+  const plain = Backends.systemoneLaunchArgs("/x/llama-server", "/m.gguf", "127.0.0.1", 8081, "/s", {})
+  assert.strictEqual(plain[plain.indexOf("--ubatch-size") + 1], "1024")
+  const own = Backends.systemoneLaunchArgs("/x/llama-server", "/m.gguf", "127.0.0.1", 8081, "/s", { extraPieces: ["-ub", "768"] })
+  assert.ok(!own.includes("--ubatch-size") && own.includes("768"))
+  const builds = [{ path: "/ik/llama-server", real: "/ik/llama-server", flags: ["--threads"] }]
+  assert.ok(!Backends.systemoneLaunchArgs("/ik/llama-server", "/m.gguf", "127.0.0.1", 8081, "/s", { builds }).includes("--ubatch-size"))
+})
+
 test("systemoneLaunchArgs drops a flag the companion's build does not list", () => {
   const builds = [{ path: "/ik/llama-server", real: "/ik/llama-server", flags: ["--threads", "--gpu-layers"] }]
   const cfg = { loadMode: "auto", cacheTypeK: "f16", threads: 4, builds }

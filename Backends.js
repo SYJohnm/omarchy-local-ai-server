@@ -528,6 +528,8 @@ function journalCommand(backendId, unitName, ownsUnit, tailLines) {
 // System One launch args: shares the same llama-server binary but with
 // minimal flags -- decision models don't need context length, speculative
 // decoding, vision, or thinking support.
+var SYSTEMONE_UBATCH = 1024
+
 function systemoneLaunchArgs(binary, selectedModel, host, port, slotSaveDir, cfg) {
   cfg = cfg || {}
   var isOverridden = typeof cfg.propOverridden === "function" ? cfg.propOverridden.bind(cfg) : function() { return false }
@@ -563,6 +565,13 @@ function systemoneLaunchArgs(binary, selectedModel, host, port, slotSaveDir, cfg
   if (has("--parallel") && !isOverridden("parallel") && cfg.parallel) args.push("--parallel", cfg.parallel)
   if (!isOverridden("systemoneCtx") && cfg.systemoneCtx && parseInt(cfg.systemoneCtx, 10) > 0)
     args.push("--ctx-size", cfg.systemoneCtx)
+  // A decision request is evaluated in one physical batch, and the engine's
+  // default of 512 tokens refused a list of forty lines ("input is too large
+  // to process"). 1024 takes it for about 70 MiB more on d1-2B; 2048 ran an
+  // 8 GB card out of memory beside a chat model. Extra args that set it win.
+  var pieces = cfg.extraPieces || []
+  if (has("--ubatch-size") && pieces.indexOf("--ubatch-size") === -1 && pieces.indexOf("-ub") === -1)
+    args.push("--ubatch-size", String(SYSTEMONE_UBATCH))
 
   // Extra args are already split into one token per element; concatenating the
   // whole list once is what the caller expects. The env prefix belongs in the
