@@ -340,11 +340,19 @@ var READ_SCRIPT =
   'printf "\\n%s\\n" "$d"; if [ -n "$4" ] && [ -e "$4" ]; then cat -- "$4" || r=failed; fi; ' +
   'printf "\\n%s\\n%s" "$d" "$r"'
 
-// Writes stdin to $1. The file that was there is copied beside it first, and
-// nothing is written unless that copy was made.
+// Writes stdin to $1. The whole text is staged in a file of its own beside
+// the target and moved over it, so the file in use is never a half-written
+// one. The file that was there is first copied to $1.bak-local-ai, by the
+// same staging: a link sitting at that name is replaced, not written through,
+// and nothing is written unless the copy was made. A target that is itself a
+// link (dotfiles kept elsewhere) stays a link; the file it names is replaced.
 var WRITE_SCRIPT =
-  'umask 077; if [ -e "$1" ]; then cp -p -- "$1" "$1.bak-local-ai" || exit 1; fi; ' +
-  'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
+  'umask 077; t=; bt=; trap \'rm -f -- "$t" "$bt"\' EXIT; ' +
+  'mkdir -p -- "$(dirname -- "$1")" || exit 1; f=$(readlink -f -- "$1") && [ -n "$f" ] || exit 1; ' +
+  't=$(mktemp -- "$f.XXXXXX") && cat > "$t" || exit 1; ' +
+  'if [ -e "$f" ]; then bt=$(mktemp -- "$1.bak-local-ai.XXXXXX") && cp -p -- "$f" "$bt" && ' +
+  'mv -fT -- "$bt" "$1.bak-local-ai" && chmod --reference="$f" -- "$t" || exit 1; fi; ' +
+  'mv -fT -- "$t" "$f"'
 
 /**
  * The three parts of what READ_SCRIPT printed, or null when they are not

@@ -195,18 +195,40 @@ test("nothing is written over a file whose copy could not be made", () => {
   const { spawnSync } = require("node:child_process")
   const fs = require("node:fs"), os = require("node:os"), path = require("node:path")
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-write-"))
-  const file = path.join(dir, "f")
-  const write = () => spawnSync("sh", ["-c", Harness.WRITE_SCRIPT, "_", file], { input: "new" }).status
+  const file = path.join(dir, "f"), bak = file + ".bak-local-ai"
+  const write = (text = "new") => spawnSync("sh", ["-c", Harness.WRITE_SCRIPT, "_", file], { input: text }).status
+  const names = () => fs.readdirSync(dir).sort()
   try {
     assert.strictEqual(write(), 0)                                   // no file yet: nothing to copy
-    assert.strictEqual(fs.existsSync(file + ".bak-local-ai"), false)
-    fs.writeFileSync(file, "old")
+    assert.deepStrictEqual(names(), ["f"])
+    assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600)
+    fs.writeFileSync(file, "old"); fs.chmodSync(file, 0o640)
     assert.strictEqual(write(), 0)
-    assert.strictEqual(fs.readFileSync(file + ".bak-local-ai", "utf8"), "old")
-    // the copy cannot be replaced (a folder sits where it goes): the file stays as it is
-    fs.rmSync(file + ".bak-local-ai"); fs.mkdirSync(file + ".bak-local-ai"); fs.chmodSync(file + ".bak-local-ai", 0o500)
-    fs.writeFileSync(file, "keep")
-    assert.notStrictEqual(write(), 0)
-    assert.strictEqual(fs.readFileSync(file, "utf8"), "keep")
-  } finally { fs.chmodSync(file + ".bak-local-ai", 0o700); fs.rmSync(dir, { recursive: true }) }
+    assert.strictEqual(fs.readFileSync(bak, "utf8"), "old")
+    assert.strictEqual(fs.readFileSync(file, "utf8"), "new")
+    assert.strictEqual(fs.statSync(file).mode & 0o777, 0o640)        // the file keeps its mode
+    assert.deepStrictEqual(names(), ["f", "f.bak-local-ai"])         // nothing staged is left behind
+
+    // a link sitting where the copy goes is replaced; what it pointed at is not written
+    const other = path.join(dir, "other"); fs.writeFileSync(other, "unrelated")
+    fs.rmSync(bak); fs.symlinkSync(other, bak)
+    assert.strictEqual(write("newer"), 0)
+    assert.strictEqual(fs.readFileSync(other, "utf8"), "unrelated")
+    assert.strictEqual(fs.lstatSync(bak).isSymbolicLink(), false)
+    assert.strictEqual(fs.readFileSync(bak, "utf8"), "new")
+
+    // the copy cannot be made (a folder sits there): the file stays as it is
+    fs.rmSync(bak); fs.mkdirSync(bak)
+    assert.notStrictEqual(write("lost"), 0)
+    assert.strictEqual(fs.readFileSync(file, "utf8"), "newer")
+    assert.deepStrictEqual(names(), ["f", "f.bak-local-ai", "other"])
+    fs.rmdirSync(bak)
+
+    // the file is itself a link: it stays one, and the file it names is replaced
+    const real = path.join(dir, "real"); fs.renameSync(file, real); fs.symlinkSync(real, file)
+    assert.strictEqual(write("through"), 0)
+    assert.strictEqual(fs.lstatSync(file).isSymbolicLink(), true)
+    assert.strictEqual(fs.readFileSync(real, "utf8"), "through")
+    assert.strictEqual(fs.readFileSync(bak, "utf8"), "newer")
+  } finally { fs.rmSync(dir, { recursive: true }) }
 })
