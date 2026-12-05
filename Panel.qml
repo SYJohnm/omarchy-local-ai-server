@@ -2344,7 +2344,7 @@ Panel {
         // Nothing is written unless all three came back as themselves.
         var read = Harness.splitRead(text)
         if (!read) {
-          root.harnessNote = job.harness.label + ": the server's reply could not be read — nothing written"
+          root.harnessNote = job.harness.label + ": the server or the file could not be read — nothing written"
           root.harnessJob = null
           return
         }
@@ -2384,9 +2384,7 @@ Panel {
     function next() {
       var w = root.harnessJob.writes.shift()
       text = w.text
-      command = ["sh", "-c",
-        'umask 077; [ -e "$1" ] && cp -p -- "$1" "$1.bak-local-ai"; mkdir -p -- "$(dirname -- "$1")" && cat > "$1"',
-        "_", w.path]
+      command = ["sh", "-c", Harness.WRITE_SCRIPT, "_", w.path]
       running = true
     }
     onStarted: {
@@ -2402,7 +2400,7 @@ Panel {
       if (!job) return
       root.harnessNote = code === 0
         ? job.note + ". The old file is kept beside it as .bak-local-ai."
-        : job.harness.label + ": could not write ~/" + job.harness.path
+        : job.harness.label + ": could not back up or write ~/" + job.harness.path
     }
   }
 

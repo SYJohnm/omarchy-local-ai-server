@@ -156,27 +156,57 @@ test("pi: its settings follow the provider to its new name", () => {
 // ---- Reading the server's reply and the user's files on one stream ----
 
 test("a server reply cannot pass part of itself off as the harness's file", () => {
-  const { execFileSync } = require("node:child_process")
-  const http = require("node:http"), fs = require("node:fs"), os = require("node:os"), path = require("node:path")
   const mark = "0123456789abcdef0123456789abcdef"
   const ok = '{"data":[{"id":"m"}]}'
-  // well-formed: three parts, whatever the files hold
-  assert.deepStrictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\nfile\n\n" + mark + "\n"),
+  const tail = "\n" + mark + "\nok"
+  // well-formed: the reply, the two files, and the word that every read worked
+  assert.deepStrictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\nfile\n\n" + mark + "\n" + tail),
     { model: "m", file: "file\n", follow: "" })
-  // the old separator, or a mark that is not this read's, stays inside the reply
-  const sly = ok + "\n\x1e\n{\"evil\":1}\n\x1e\n"
-  assert.strictEqual(Harness.splitRead(mark + "\n" + sly + "\n" + mark + "\nfile\n" + mark + "\n"), null)  // reply is not JSON any more
-  // a reply that did guess the mark makes four parts: nothing is written
-  assert.strictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\nevil\n" + mark + "\nfile\n" + mark + "\n"), null)
+  // the old separator stays inside the reply, which is then not JSON
+  assert.strictEqual(Harness.splitRead(mark + "\n" + ok + "\n\x1e\n{}\n" + mark + "\nfile\n" + mark + "\n" + tail), null)
+  // a reply that did guess the mark makes one part too many
+  assert.strictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\nevil\n" + mark + "\nfile\n" + mark + "\n" + tail), null)
   assert.strictEqual(Harness.splitRead(ok), null)
-  assert.strictEqual(Harness.splitRead(mark + "\n{}\n" + mark + "\nfile\n" + mark + "\n"), null)       // no model listed
+  assert.strictEqual(Harness.splitRead(mark + "\n{}\n" + mark + "\nfile\n" + mark + "\n" + tail), null)   // no model listed
+  // a read that failed
+  assert.strictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\n\n" + mark + "\n\n" + mark + "\nfailed"), null)
+})
 
-  // the script itself, against a file on disk and nothing listening
+test("a file that is there and cannot be read stops the write; one that is absent does not", async () => {
+  const { execFile } = require("node:child_process")
+  const http = require("node:http"), fs = require("node:fs"), os = require("node:os"), path = require("node:path")
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-read-"))
-  fs.writeFileSync(path.join(dir, "f"), "mine\n")
-  const out = execFileSync("sh", ["-c", Harness.READ_SCRIPT, "_", "127.0.0.1", "9", path.join(dir, "f"), ""]).toString()
-  const m = out.slice(0, 32)
-  assert.match(m, /^[0-9a-f]{32}$/)
-  assert.deepStrictEqual(out.slice(33).split("\n" + m + "\n"), ["", "mine\n", ""])
-  fs.rmSync(dir, { recursive: true })
+  const file = path.join(dir, "f")
+  const srv = http.createServer((q, r) => r.end(JSON.stringify({ data: [{ id: "m" }] })))
+  await new Promise(done => srv.listen(0, "127.0.0.1", done))
+  const read = () => new Promise(done =>
+    execFile("sh", ["-c", Harness.READ_SCRIPT, "_", "127.0.0.1", String(srv.address().port), file, ""],
+      (err, out) => done(Harness.splitRead(out))))
+  try {
+    assert.deepStrictEqual(await read(), { model: "m", file: "", follow: "" })    // absent: an empty file to fill
+    fs.writeFileSync(file, "mine\n")
+    assert.deepStrictEqual(await read(), { model: "m", file: "mine\n", follow: "" })
+    fs.chmodSync(file, 0o000)
+    assert.strictEqual(await read(), null)                                         // there, unreadable: nothing written
+  } finally { srv.close(); fs.rmSync(dir, { recursive: true }) }
+})
+
+test("nothing is written over a file whose copy could not be made", () => {
+  const { spawnSync } = require("node:child_process")
+  const fs = require("node:fs"), os = require("node:os"), path = require("node:path")
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-write-"))
+  const file = path.join(dir, "f")
+  const write = () => spawnSync("sh", ["-c", Harness.WRITE_SCRIPT, "_", file], { input: "new" }).status
+  try {
+    assert.strictEqual(write(), 0)                                   // no file yet: nothing to copy
+    assert.strictEqual(fs.existsSync(file + ".bak-local-ai"), false)
+    fs.writeFileSync(file, "old")
+    assert.strictEqual(write(), 0)
+    assert.strictEqual(fs.readFileSync(file + ".bak-local-ai", "utf8"), "old")
+    // the copy cannot be replaced (a folder sits where it goes): the file stays as it is
+    fs.rmSync(file + ".bak-local-ai"); fs.mkdirSync(file + ".bak-local-ai"); fs.chmodSync(file + ".bak-local-ai", 0o500)
+    fs.writeFileSync(file, "keep")
+    assert.notStrictEqual(write(), 0)
+    assert.strictEqual(fs.readFileSync(file, "utf8"), "keep")
+  } finally { fs.chmodSync(file + ".bak-local-ai", 0o700); fs.rmSync(dir, { recursive: true }) }
 })

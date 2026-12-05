@@ -332,14 +332,24 @@ function follow(id, text, was, key) {
 // reply off as the user's file.
 // $1 host, $2 port, $3 the file, $4 the second file or "".
 var READ_SCRIPT =
-  'd=$(od -An -N16 -tx1 /dev/urandom | tr -d " \\n"); [ "${#d}" -eq 32 ] || exit 1; ' +
-  'printf "%s\\n" "$d"; curl -s --max-filesize 4194304 -m 3 "http://$1:$2/v1/models"; ' +
-  'printf "\\n%s\\n" "$d"; cat -- "$3" 2>/dev/null; ' +
-  'printf "\\n%s\\n" "$d"; [ -n "$4" ] && cat -- "$4" 2>/dev/null; true'
+  'd=$(od -An -N16 -tx1 /dev/urandom | tr -d " \\n"); [ "${#d}" -eq 32 ] || exit 1; r=ok; ' +
+  'printf "%s\\n" "$d"; curl -s --max-filesize 4194304 -m 3 "http://$1:$2/v1/models" || r=failed; ' +
+  // A file that is not there reads as empty; one that is there and will not
+  // read is a failure, or its providers would be written over as if it had none.
+  'printf "\\n%s\\n" "$d"; if [ -e "$3" ]; then cat -- "$3" || r=failed; fi; ' +
+  'printf "\\n%s\\n" "$d"; if [ -n "$4" ] && [ -e "$4" ]; then cat -- "$4" || r=failed; fi; ' +
+  'printf "\\n%s\\n%s" "$d" "$r"'
+
+// Writes stdin to $1. The file that was there is copied beside it first, and
+// nothing is written unless that copy was made.
+var WRITE_SCRIPT =
+  'umask 077; if [ -e "$1" ]; then cp -p -- "$1" "$1.bak-local-ai" || exit 1; fi; ' +
+  'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
 
 /**
  * The three parts of what READ_SCRIPT printed, or null when they are not
- * exactly three behind a well-formed mark, or the server listed no model.
+ * exactly three behind a well-formed mark, a read failed, or the server
+ * listed no model.
  * @returns {{model: string, file: string, follow: string}|null}
  */
 function splitRead(text) {
@@ -348,7 +358,7 @@ function splitRead(text) {
   var mark = nl === 32 ? s.slice(0, 32) : ""
   if (!/^[0-9a-f]{32}$/.test(mark)) return null
   var parts = s.slice(33).split("\n" + mark + "\n")
-  if (parts.length !== 3) return null
+  if (parts.length !== 4 || parts[3] !== "ok") return null
   var model = ""
   try { model = JSON.parse(parts[0]).data[0].id } catch (e) {}
   if (typeof model !== "string" || model === "") return null
@@ -357,5 +367,5 @@ function splitRead(text) {
 
 if (typeof module !== "undefined") {
   module.exports = { LIST: LIST, get: get, write: write, follow: follow, probeScript: probeScript,
-                     READ_SCRIPT: READ_SCRIPT, splitRead: splitRead }
+                     READ_SCRIPT: READ_SCRIPT, WRITE_SCRIPT: WRITE_SCRIPT, splitRead: splitRead }
 }
