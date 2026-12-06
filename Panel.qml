@@ -2354,6 +2354,7 @@ Panel {
           baseUrl: "http://" + root.host + ":" + job.port + "/v1",
           port: job.port,
           model: model,
+          thinks: read.thinks,
           ctx: stat ? stat.ctx : 0,
           label: Backends.get(root.engineOf(job.index)).label,
           engine: root.engineOf(job.index)

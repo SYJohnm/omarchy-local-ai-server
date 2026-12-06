@@ -156,20 +156,21 @@ test("pi: its settings follow the provider to its new name", () => {
 // ---- Reading the server's reply and the user's files on one stream ----
 
 test("a server reply cannot pass part of itself off as the harness's file", () => {
-  const mark = "0123456789abcdef0123456789abcdef"
+  const mark = "0123456789abcdef0123456789abcdef", sep = "\n" + mark + "\n"
   const ok = '{"data":[{"id":"m"}]}'
-  const tail = "\n" + mark + "\nok"
-  // well-formed: the reply, the two files, and the word that every read worked
-  assert.deepStrictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\nfile\n\n" + mark + "\n" + tail),
-    { model: "m", file: "file\n", follow: "" })
+  // the reply, what the server says of itself, the two files, and the word that every read worked
+  const whole = (reply, props, file) => mark + "\n" + reply + sep + props + sep + file + sep + sep + "ok"
+  assert.deepStrictEqual(Harness.splitRead(whole(ok, "", "file\n")),
+    { model: "m", thinks: false, file: "file\n", follow: "" })
   // the old separator stays inside the reply, which is then not JSON
-  assert.strictEqual(Harness.splitRead(mark + "\n" + ok + "\n\x1e\n{}\n" + mark + "\nfile\n" + mark + "\n" + tail), null)
-  // a reply that did guess the mark makes one part too many
-  assert.strictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\nevil\n" + mark + "\nfile\n" + mark + "\n" + tail), null)
+  assert.strictEqual(Harness.splitRead(whole(ok + "\n\x1e\n{}", "", "file")), null)
+  // a reply that did guess the mark makes one part too many, in either answer
+  assert.strictEqual(Harness.splitRead(whole(ok + sep + "evil", "", "file")), null)
+  assert.strictEqual(Harness.splitRead(whole(ok, "{}" + sep + "evil", "file")), null)
   assert.strictEqual(Harness.splitRead(ok), null)
-  assert.strictEqual(Harness.splitRead(mark + "\n{}\n" + mark + "\nfile\n" + mark + "\n" + tail), null)   // no model listed
+  assert.strictEqual(Harness.splitRead(whole("{}", "", "file")), null)             // no model listed
   // a read that failed
-  assert.strictEqual(Harness.splitRead(mark + "\n" + ok + "\n" + mark + "\n\n" + mark + "\n\n" + mark + "\nfailed"), null)
+  assert.strictEqual(Harness.splitRead(whole(ok, "", "").replace(/ok$/, "failed")), null)
 })
 
 test("a file that is there and cannot be read stops the write; one that is absent does not", async () => {
@@ -183,9 +184,9 @@ test("a file that is there and cannot be read stops the write; one that is absen
     execFile("sh", ["-c", Harness.READ_SCRIPT, "_", "127.0.0.1", String(srv.address().port), file, ""],
       (err, out) => done(Harness.splitRead(out))))
   try {
-    assert.deepStrictEqual(await read(), { model: "m", file: "", follow: "" })    // absent: an empty file to fill
+    assert.deepStrictEqual(await read(), { model: "m", thinks: false, file: "", follow: "" })    // absent: an empty file to fill
     fs.writeFileSync(file, "mine\n")
-    assert.deepStrictEqual(await read(), { model: "m", file: "mine\n", follow: "" })
+    assert.deepStrictEqual(await read(), { model: "m", thinks: false, file: "mine\n", follow: "" })
     fs.chmodSync(file, 0o000)
     assert.strictEqual(await read(), null)                                         // there, unreadable: nothing written
   } finally { srv.close(); fs.rmSync(dir, { recursive: true }) }
@@ -231,4 +232,24 @@ test("nothing is written over a file whose copy could not be made", () => {
     assert.strictEqual(fs.readFileSync(real, "utf8"), "through")
     assert.strictEqual(fs.readFileSync(bak, "utf8"), "newer")
   } finally { fs.rmSync(dir, { recursive: true }) }
+})
+
+test("omp is given the thinking switch only for a model the server says reasons", () => {
+  const mark = "0123456789abcdef0123456789abcdef", sep = "\n" + mark + "\n"
+  const read = (models, props) => Harness.splitRead(mark + "\n" + models + sep + props + sep + sep + sep + "ok")
+  const plain = '{"data":[{"id":"m"}]}'
+  // RustingStrata lists effort levels with the model; llama.cpp shows its template
+  assert.strictEqual(read('{"data":[{"id":"m","meta":{"reasoning_effort":["off","low"]}}]}', "").thinks, true)
+  assert.strictEqual(read(plain, '{"chat_template":"{% if enable_thinking %}<think>"}').thinks, true)
+  assert.strictEqual(read(plain, '{"chat_template":"plain"}').thinks, false)
+  assert.strictEqual(read(plain, "not json").thinks, false)          // no /props: nothing fails
+  assert.strictEqual(read('{"data":[{"id":"m","meta":{"reasoning_effort":[]}}]}', "").thinks, false)
+
+  const server = { baseUrl: "http://127.0.0.1:8080/v1", port: 8080, model: "m", ctx: 65536, engine: "rustingstrata" }
+  const on = Harness.write("omp", "", Object.assign({ thinks: true }, server)).text
+  assert.match(on, /compat:\n      supportsDeveloperRole: false\n      thinkingFormat: qwen-chat-template\n      supportsReasoningEffort: false\n    models:/)
+  assert.match(on, /reasoning: true/)
+  const off = Harness.write("omp", "", server).text
+  assert.doesNotMatch(off, /thinkingFormat/)
+  assert.match(off, /reasoning: false/)
 })

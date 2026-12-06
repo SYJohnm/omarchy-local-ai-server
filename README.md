@@ -363,7 +363,7 @@ provider the harness can switch to (`/model` or its equivalent):
 | Harness | File | What is written |
 | --- | --- | --- |
 | pi | `~/.pi/agent/models.json` | a provider with the model id and its context |
-| omp | `~/.omp/agent/models.yml` | a provider with the model id and its context |
+| omp | `~/.omp/agent/models.yml` | a provider with the model id and its context; for a model the server says reasons, the setting that lets omp's thinking level turn the reasoning on and off |
 | OpenCode | `~/.config/opencode/opencode.json` | a provider with its model and limits |
 | crush | `~/.config/crush/crush.json` | a provider; crush asks the server for its models |
 | Hermes | `~/.hermes/config.yaml` | an entry of `providers:` with the address |

@@ -151,21 +151,30 @@ function writeOmp(text, s) {
   for (var i = 0; i < lines.length; i++) if (/^providers:\s*$/.test(lines[i])) { top = i; break }
   if (top === -1) { lines.push("providers:"); top = lines.length - 1 }
   var name = JSON.stringify(s.model)
-  lines.splice(top + 1, 0,
+  var block = []
+  block.push(
     "  " + key + ":",
     "    baseUrl: " + s.baseUrl,
     "    api: openai-completions",
     "    auth: none",
     "    compat:",
-    "      supportsDeveloperRole: false",
+    "      supportsDeveloperRole: false")
+  // omp's thinking level then turns the reasoning on and off: this format is
+  // the one that sends `enable_thinking` where these servers read it. Without
+  // it every level sends the same request.
+  if (s.thinks) block.push(
+    "      thinkingFormat: qwen-chat-template",
+    "      supportsReasoningEffort: false")
+  block.push(
     "    models:",
     "      - id: " + name,
     "        name: " + name,
-    "        reasoning: false",
+    "        reasoning: " + (s.thinks ? "true" : "false"),
     "        input: [text]",
     "        contextWindow: " + contextOf(s),
     "        maxTokens: " + outputOf(s),
     "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}")
+  Array.prototype.splice.apply(lines, [top + 1, 0].concat(block))
   return { text: lines.join("\n") + "\n", note: renamedNote(key, have.at) }
 }
 
@@ -334,6 +343,9 @@ function follow(id, text, was, key) {
 var READ_SCRIPT =
   'd=$(od -An -N16 -tx1 /dev/urandom | tr -d " \\n"); [ "${#d}" -eq 32 ] || exit 1; r=ok; ' +
   'printf "%s\\n" "$d"; curl -s --max-filesize 4194304 -m 3 "http://$1:$2/v1/models" || r=failed; ' +
+  // What the server says of itself, for whether its model thinks. Not every
+  // engine has it, so its absence fails nothing.
+  'printf "\\n%s\\n" "$d"; curl -s --max-filesize 4194304 -m 3 "http://$1:$2/props" || true; ' +
   // A file that is not there reads as empty; one that is there and will not
   // read is a failure, or its providers would be written over as if it had none.
   'printf "\\n%s\\n" "$d"; if [ -e "$3" ]; then cat -- "$3" || r=failed; fi; ' +
@@ -355,10 +367,12 @@ var WRITE_SCRIPT =
   'mv -fT -- "$t" "$f"'
 
 /**
- * The three parts of what READ_SCRIPT printed, or null when they are not
- * exactly three behind a well-formed mark, a read failed, or the server
- * listed no model.
- * @returns {{model: string, file: string, follow: string}|null}
+ * The parts of what READ_SCRIPT printed, or null when they are not exactly
+ * the ones expected behind a well-formed mark, a read failed, or the server
+ * listed no model. `thinks`: the server says its model reasons and that the
+ * reasoning can be turned off -- RustingStrata lists its effort levels with
+ * the model, llama.cpp shows a template that reads `enable_thinking`.
+ * @returns {{model: string, thinks: boolean, file: string, follow: string}|null}
  */
 function splitRead(text) {
   var s = String(text || "")
@@ -366,11 +380,16 @@ function splitRead(text) {
   var mark = nl === 32 ? s.slice(0, 32) : ""
   if (!/^[0-9a-f]{32}$/.test(mark)) return null
   var parts = s.slice(33).split("\n" + mark + "\n")
-  if (parts.length !== 4 || parts[3] !== "ok") return null
-  var model = ""
-  try { model = JSON.parse(parts[0]).data[0].id } catch (e) {}
+  if (parts.length !== 5 || parts[4] !== "ok") return null
+  var model = "", thinks = false
+  try {
+    var first = JSON.parse(parts[0]).data[0]
+    model = first.id
+    thinks = !!first.meta && Array.isArray(first.meta.reasoning_effort) && first.meta.reasoning_effort.length > 0
+  } catch (e) {}
   if (typeof model !== "string" || model === "") return null
-  return { model: model, file: parts[1], follow: parts[2] }
+  try { thinks = thinks || String(JSON.parse(parts[1]).chat_template || "").indexOf("enable_thinking") !== -1 } catch (e2) {}
+  return { model: model, thinks: thinks, file: parts[2], follow: parts[3] }
 }
 
 if (typeof module !== "undefined") {
