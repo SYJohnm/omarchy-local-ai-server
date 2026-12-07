@@ -4357,6 +4357,13 @@ Panel {
     // Per-instance and companion control, so a keybinding or a script can
     // drive the servers the Server page shows rows for -- not just the first
     // one. Index 0 is the primary, the same server start/stop act on.
+    // The Server page's "add" and per-row model picker, for scripts.
+    function addInstance(): void { root.addInstance() }
+    function removeInstance(index: int): void { if (index > 0) root.removeInstance(index) }
+    // As the backend picker: the running server is stopped, then the new
+    // backend starts on its own once its model has resolved.
+    function backend(id: string): void { if (Backends.ids().indexOf(id) !== -1) root.requestBackend(id) }
+    function instanceModel(index: int, path: string): void { if (index > 0) root.setInstanceModel(index, path) }
     function startInstance(index: int): void {
       if (index === 0) { root.scriptStart(); return }
       var runner = root.runnerFor(index)
