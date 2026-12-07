@@ -186,6 +186,8 @@ function get(id) {
 // pi: models.json, one provider a server. The provider already pointing at
 // this address is carried over whole (its compat block, its API key) under the
 // engine's name; otherwise one is added.
+var PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+
 function writePi(text, s) {
   var data
   try { data = String(text || "").trim() === "" ? {} : JSON.parse(text) } catch (e) { return { error: "models.json is not valid JSON" } }
@@ -203,6 +205,16 @@ function writePi(text, s) {
   if (ctx > 0) m.contextWindow = ctx
   if (!m.contextWindow) m.contextWindow = 8192
   m.maxTokens = Math.min(Number(m.maxTokens) || 8192, m.contextWindow)
+  // A server that lists its effort levels (RustingStrata) gets them as pi's
+  // thinking levels, sent as reasoning_effort; pi cannot guess that from a local URL.
+  // Otherwise the model's reasoning settings are left as they are.
+  var efforts = s.efforts || []
+  if (efforts.length > 0) {
+    m.reasoning = true
+    m.thinkingLevelMap = {}
+    PI_LEVELS.forEach(function(l) { m.thinkingLevelMap[l] = efforts.indexOf(l) !== -1 ? l : null })
+    m.compat = Object.assign({}, m.compat, { thinkingFormat: "openai", supportsReasoningEffort: true })
+  }
   // One server, one model: a list left from a router would offer names this server does not answer to.
   p.models = [m]
   return { text: JSON.stringify(data, null, 2) + "\n", note: renamedNote(key, was),
@@ -381,15 +393,17 @@ function splitRead(text) {
   if (!/^[0-9a-f]{32}$/.test(mark)) return null
   var parts = s.slice(33).split("\n" + mark + "\n")
   if (parts.length !== 5 || parts[4] !== "ok") return null
-  var model = "", thinks = false
+  var model = "", thinks = false, efforts = [], ctx = 0
   try {
     var first = JSON.parse(parts[0]).data[0]
     model = first.id
-    thinks = !!first.meta && Array.isArray(first.meta.reasoning_effort) && first.meta.reasoning_effort.length > 0
+    if (first.meta && Array.isArray(first.meta.reasoning_effort)) efforts = first.meta.reasoning_effort.map(String)
+    thinks = efforts.length > 0
+    ctx = (first.meta && Number(first.meta.n_ctx)) || 0
   } catch (e) {}
   if (typeof model !== "string" || model === "") return null
   try { thinks = thinks || String(JSON.parse(parts[1]).chat_template || "").indexOf("enable_thinking") !== -1 } catch (e2) {}
-  return { model: model, thinks: thinks, file: parts[2], follow: parts[3] }
+  return { model: model, thinks: thinks, efforts: efforts, ctx: ctx, file: parts[2], follow: parts[3] }
 }
 
 if (typeof module !== "undefined") {

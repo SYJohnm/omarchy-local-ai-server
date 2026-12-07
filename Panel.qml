@@ -2355,7 +2355,8 @@ Panel {
           port: job.port,
           model: model,
           thinks: read.thinks,
-          ctx: stat ? stat.ctx : 0,
+          efforts: read.efforts,
+          ctx: (stat && stat.ctx) || read.ctx,
           label: Backends.get(root.engineOf(job.index)).label,
           engine: root.engineOf(job.index)
         })

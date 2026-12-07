@@ -161,7 +161,7 @@ test("a server reply cannot pass part of itself off as the harness's file", () =
   // the reply, what the server says of itself, the two files, and the word that every read worked
   const whole = (reply, props, file) => mark + "\n" + reply + sep + props + sep + file + sep + sep + "ok"
   assert.deepStrictEqual(Harness.splitRead(whole(ok, "", "file\n")),
-    { model: "m", thinks: false, file: "file\n", follow: "" })
+    { model: "m", thinks: false, efforts: [], ctx: 0, file: "file\n", follow: "" })
   // the old separator stays inside the reply, which is then not JSON
   assert.strictEqual(Harness.splitRead(whole(ok + "\n\x1e\n{}", "", "file")), null)
   // a reply that did guess the mark makes one part too many, in either answer
@@ -184,9 +184,9 @@ test("a file that is there and cannot be read stops the write; one that is absen
     execFile("sh", ["-c", Harness.READ_SCRIPT, "_", "127.0.0.1", String(srv.address().port), file, ""],
       (err, out) => done(Harness.splitRead(out))))
   try {
-    assert.deepStrictEqual(await read(), { model: "m", thinks: false, file: "", follow: "" })    // absent: an empty file to fill
+    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, file: "", follow: "" })    // absent: an empty file to fill
     fs.writeFileSync(file, "mine\n")
-    assert.deepStrictEqual(await read(), { model: "m", thinks: false, file: "mine\n", follow: "" })
+    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, file: "mine\n", follow: "" })
     fs.chmodSync(file, 0o000)
     assert.strictEqual(await read(), null)                                         // there, unreadable: nothing written
   } finally { srv.close(); fs.rmSync(dir, { recursive: true }) }
@@ -250,6 +250,14 @@ test("omp is given the thinking switch only for a model the server says reasons"
   assert.match(on, /compat:\n      supportsDeveloperRole: false\n      thinkingFormat: qwen-chat-template\n      supportsReasoningEffort: false\n    models:/)
   assert.match(on, /reasoning: true/)
   const off = Harness.write("omp", "", server).text
+  // pi: the server's own levels become pi's, xhigh included; the rest are hidden
+  const listed = read('{"data":[{"id":"m","meta":{"n_ctx":131072,"reasoning_effort":["off","low","high","xhigh"]}}]}', "")
+  assert.strictEqual(listed.ctx, 131072)
+  const pm = JSON.parse(Harness.write("pi", "", Object.assign({}, server, { efforts: listed.efforts })).text).providers.rustingstrata.models[0]
+  assert.strictEqual(pm.reasoning, true)
+  assert.deepStrictEqual(pm.thinkingLevelMap, { off: "off", minimal: null, low: "low", medium: null, high: "high", xhigh: "xhigh", max: null })
+  assert.deepStrictEqual(pm.compat, { thinkingFormat: "openai", supportsReasoningEffort: true })
+  assert.strictEqual(JSON.parse(Harness.write("pi", "", server).text).providers.rustingstrata.models[0].reasoning, false)
   assert.doesNotMatch(off, /thinkingFormat/)
   assert.match(off, /reasoning: false/)
 })
