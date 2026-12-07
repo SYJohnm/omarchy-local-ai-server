@@ -2325,7 +2325,7 @@ Panel {
     var snap = root.instanceState(index)
     if (!h) { root.harnessNote = "Unknown harness: " + id; return }
     if (!snap.running) { root.harnessNote = "Server " + index + " is not running."; return }
-    if (harnessReadProc.running || harnessWriteProc.running) return
+    if (harnessReadProc.running || harnessWriteProc.running || harnessPublishProc.running) return
     var dir = String(home || "") !== "" ? String(home) : Quickshell.env("HOME")
     root.harnessJob = { harness: h, index: index, port: snap.port, path: dir + "/" + h.path,
                         followPath: h.follows ? dir + "/" + h.follows : "" }
@@ -2375,19 +2375,26 @@ Panel {
         var followed = result.was && job.followPath !== ""
           ? Harness.follow(job.harness.id, read.follow, result.was, result.key) : ""
         if (followed !== "") job.writes.push({ path: job.followPath, text: followed })
+        job.staged = []
         harnessWriteProc.next()
       }
     }
   }
+  // Every file of a write is staged first; only then are they published, in
+  // one go, so a failure on the second leaves the first as it was.
   Process {
     id: harnessWriteProc
     property string text: ""
     stdinEnabled: true
     function next() {
-      var w = root.harnessJob.writes.shift()
+      var w = root.harnessJob.writes[root.harnessJob.staged.length / 4]
       text = w.text
-      command = ["sh", "-c", Harness.WRITE_SCRIPT, "_", w.path]
+      command = ["sh", "-c", Harness.STAGE_SCRIPT, "_", w.path]
       running = true
+    }
+    stdout: StdioCollector {
+      id: harnessStageOut
+      waitForEnd: true
     }
     onStarted: {
       write(text)
@@ -2397,12 +2404,50 @@ Panel {
     onExited: function(code) {
       stdinEnabled = true
       var job = root.harnessJob
-      if (job && code === 0 && job.writes.length > 0) { Qt.callLater(next); return }
+      if (!job) return
+      var lines = String(harnessStageOut.text).split("\n")
+      if (code === 0 && lines.length >= 3) {
+        var w = job.writes[job.staged.length / 4]
+        job.staged = job.staged.concat([w.path, lines[0], lines[1], lines[2]])
+        if (job.staged.length / 4 < job.writes.length) { Qt.callLater(next); return }
+        harnessPublishProc.command = ["sh", "-c", Harness.PUBLISH_SCRIPT, "_"].concat(job.staged)
+        harnessPublishProc.running = true
+        return
+      }
+      // Nothing was published: drop what was staged.
+      var left = []
+      for (var i = 0; i < job.staged.length; i += 4) left.push(job.staged[i + 2], job.staged[i + 3])
+      left = left.filter(function(x) { return x !== "" })
+      if (left.length > 0) Quickshell.execDetached(["rm", "-f", "--"].concat(left))
+      root.harnessJob = null
+      root.harnessNote = job.harness.label + ": could not back up or write " +
+        job.writes[job.staged.length / 4].path + " — nothing changed"
+    }
+  }
+  Process {
+    id: harnessPublishProc
+    stdout: StdioCollector {
+      id: harnessPublishOut
+      waitForEnd: true
+    }
+    onExited: function(code) {
+      var job = root.harnessJob
       root.harnessJob = null
       if (!job) return
-      root.harnessNote = code === 0
-        ? job.note + ". The old file is kept beside it as .bak-local-ai."
-        : job.harness.label + ": could not back up or write ~/" + job.harness.path
+      if (code === 0) {
+        root.harnessNote = job.note + ". The old file is kept beside it as .bak-local-ai."
+        return
+      }
+      // Which file failed, and whether those published before it were put back.
+      var failed = "", changed = []
+      String(harnessPublishOut.text).split("\n").forEach(function(l) {
+        if (l.indexOf("failed ") === 0) failed = l.slice(7)
+        else if (l.indexOf("changed ") === 0) changed.push(l.slice(8))
+      })
+      root.harnessNote = job.harness.label + ": could not write " + (failed || "a file") +
+        (changed.length === 0 ? " — nothing changed"
+          : ". " + changed.join(", ") + " was changed and could not be put back: its old text is in " +
+            changed.map(function(c) { return c + ".bak-local-ai" }).join(", "))
     }
   }
 

@@ -364,19 +364,41 @@ var READ_SCRIPT =
   'printf "\\n%s\\n" "$d"; if [ -n "$4" ] && [ -e "$4" ]; then cat -- "$4" || r=failed; fi; ' +
   'printf "\\n%s\\n%s" "$d" "$r"'
 
-// Writes stdin to $1. The whole text is staged in a file of its own beside
-// the target and moved over it, so the file in use is never a half-written
-// one. The file that was there is first copied to $1.bak-local-ai, by the
-// same staging: a link sitting at that name is replaced, not written through,
-// and nothing is written unless the copy was made. A target that is itself a
-// link (dotfiles kept elsewhere) stays a link; the file it names is replaced.
-var WRITE_SCRIPT =
-  'umask 077; t=; bt=; trap \'rm -f -- "$t" "$bt"\' EXIT; ' +
+// A harness write is staged first, every file of it, then published at once.
+//
+// STAGE_SCRIPT: stdin, the new text for $1, goes into a file of its own beside
+// the target, and the file that is there is copied beside it too, so nothing
+// is published unless the copy was made. Prints three lines: the file that
+// will be replaced (a target that is a link stays one: the file it names is
+// replaced), the staged text, and the staged copy ("" when there was no file).
+// An existing file's mode goes to the new text; a new file is 0600.
+var STAGE_SCRIPT =
+  'umask 077; t=; bt=; ok=; trap \'[ -n "$ok" ] || rm -f -- "$t" "$bt"\' EXIT; ' +
   'mkdir -p -- "$(dirname -- "$1")" || exit 1; f=$(readlink -f -- "$1") && [ -n "$f" ] || exit 1; ' +
   't=$(mktemp -- "$f.XXXXXX") && cat > "$t" || exit 1; ' +
   'if [ -e "$f" ]; then bt=$(mktemp -- "$1.bak-local-ai.XXXXXX") && cp -p -- "$f" "$bt" && ' +
-  'mv -fT -- "$bt" "$1.bak-local-ai" && chmod --reference="$f" -- "$t" || exit 1; fi; ' +
-  'mv -fT -- "$t" "$f"'
+  'chmod --reference="$f" -- "$t" || exit 1; fi; ' +
+  'ok=1; printf "%s\\n%s\\n%s\\n" "$f" "$t" "$bt"'
+
+// PUBLISH_SCRIPT: arguments in fours, one per staged file: the target as
+// given, then STAGE_SCRIPT's three lines. Each copy is moved to
+// <target>.bak-local-ai (a link there is replaced, not written through), then
+// the text over the file, in order. When one fails, the files already
+// published are put back from their copies (or removed, when there was none
+// before), whatever was not published is cleaned up, and it exits 1 printing
+// `failed <target>` and, for each one published before, `restored <target>`
+// or `changed <target>` when it could not be put back.
+var PUBLISH_SCRIPT =
+  'umask 077; n=0; bad=0; ' +
+  'pub() { while [ $# -ge 4 ]; do n=$((n+1)); ' +
+  'if [ $bad -eq 0 ]; then if { [ -z "$4" ] || mv -fT -- "$4" "$1.bak-local-ai"; } && mv -fT -- "$3" "$2"; ' +
+  'then :; else bad=$n; fi; fi; rm -f -- "$3" ${4:+"$4"}; shift 4; done; }; ' +
+  'back() { i=0; while [ $# -ge 4 ] && [ $((i+=1)) -lt $bad ]; do ' +
+  'if [ -n "$4" ]; then r=$(mktemp -- "$2.XXXXXX") && cp -p -- "$1.bak-local-ai" "$r" && mv -fT -- "$r" "$2"; ' +
+  'else rm -f -- "$2"; fi && echo "restored $1" || { rm -f -- "$r"; echo "changed $1"; }; shift 4; done; }; ' +
+  'pub "$@"; [ $bad -eq 0 ] && exit 0; ' +
+  'i=0; for a in "$@"; do i=$((i+1)); [ $i -eq $(( (bad-1)*4+1 )) ] && echo "failed $a"; done; ' +
+  'back "$@"; exit 1'
 
 /**
  * The parts of what READ_SCRIPT printed, or null when they are not exactly
@@ -408,5 +430,5 @@ function splitRead(text) {
 
 if (typeof module !== "undefined") {
   module.exports = { LIST: LIST, get: get, write: write, follow: follow, probeScript: probeScript,
-                     READ_SCRIPT: READ_SCRIPT, WRITE_SCRIPT: WRITE_SCRIPT, splitRead: splitRead }
+                     READ_SCRIPT: READ_SCRIPT, STAGE_SCRIPT: STAGE_SCRIPT, PUBLISH_SCRIPT: PUBLISH_SCRIPT, splitRead: splitRead }
 }

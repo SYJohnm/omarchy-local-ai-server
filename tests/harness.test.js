@@ -197,7 +197,11 @@ test("nothing is written over a file whose copy could not be made", () => {
   const fs = require("node:fs"), os = require("node:os"), path = require("node:path")
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-write-"))
   const file = path.join(dir, "f"), bak = file + ".bak-local-ai"
-  const write = (text = "new") => spawnSync("sh", ["-c", Harness.WRITE_SCRIPT, "_", file], { input: text }).status
+  const write = (text = "new") => {
+    const s = spawnSync("sh", ["-c", Harness.STAGE_SCRIPT, "_", file], { input: text, encoding: "utf8" })
+    if (s.status !== 0) return s.status
+    return spawnSync("sh", ["-c", Harness.PUBLISH_SCRIPT, "_", file].concat(s.stdout.split("\n").slice(0, 3))).status
+  }
   const names = () => fs.readdirSync(dir).sort()
   try {
     assert.strictEqual(write(), 0)                                   // no file yet: nothing to copy
@@ -231,6 +235,49 @@ test("nothing is written over a file whose copy could not be made", () => {
     assert.strictEqual(fs.lstatSync(file).isSymbolicLink(), true)
     assert.strictEqual(fs.readFileSync(real, "utf8"), "through")
     assert.strictEqual(fs.readFileSync(bak, "utf8"), "newer")
+  } finally { fs.rmSync(dir, { recursive: true }) }
+})
+
+test("a write of two files that fails on the second puts the first back", () => {
+  const { spawnSync } = require("node:child_process")
+  const fs = require("node:fs"), os = require("node:os"), path = require("node:path")
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-pair-"))
+  const one = path.join(dir, "a", "models.json"), two = path.join(dir, "b", "settings.json")
+  const stage = (file, text) => {
+    const s = spawnSync("sh", ["-c", Harness.STAGE_SCRIPT, "_", file], { input: text, encoding: "utf8" })
+    assert.strictEqual(s.status, 0)
+    return [file].concat(s.stdout.split("\n").slice(0, 3))
+  }
+  const publish = args => spawnSync("sh", ["-c", Harness.PUBLISH_SCRIPT, "_"].concat(args), { encoding: "utf8" })
+  try {
+    fs.mkdirSync(path.dirname(one)); fs.mkdirSync(path.dirname(two))
+    fs.writeFileSync(one, "old one"); fs.writeFileSync(two, "old two")
+    // both staged, then the second's staged text is gone when it is moved in
+    let args = stage(one, "new one").concat(stage(two, "new two"))
+    fs.rmSync(args[6])
+    let r = publish(args)
+    assert.strictEqual(r.status, 1)
+    assert.match(r.stdout, new RegExp("failed " + two))
+    assert.match(r.stdout, new RegExp("restored " + one))
+    assert.strictEqual(fs.readFileSync(one, "utf8"), "old one")
+    assert.strictEqual(fs.readFileSync(two, "utf8"), "old two")
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(one)).sort(), ["models.json", "models.json.bak-local-ai"])
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(two)).sort(), ["settings.json", "settings.json.bak-local-ai"])  // nothing staged left
+
+    // a first file that was not there before is removed again
+    fs.rmSync(one); fs.rmSync(one + ".bak-local-ai")
+    args = stage(one, "new one").concat(stage(two, "new two"))
+    fs.rmSync(args[6])
+    r = publish(args)
+    assert.strictEqual(r.status, 1)
+    assert.strictEqual(fs.existsSync(one), false)
+
+    // both go through: both published, both copies kept
+    args = stage(one, "new one").concat(stage(two, "new two"))
+    assert.strictEqual(publish(args).status, 0)
+    assert.strictEqual(fs.readFileSync(one, "utf8"), "new one")
+    assert.strictEqual(fs.readFileSync(two, "utf8"), "new two")
+    assert.strictEqual(fs.readFileSync(two + ".bak-local-ai", "utf8"), "old two")
   } finally { fs.rmSync(dir, { recursive: true }) }
 })
 
