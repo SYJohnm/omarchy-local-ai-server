@@ -2370,11 +2370,11 @@ Panel {
         // The file goes in on stdin, never as an argument: a harness's file can
         // hold API keys, and a command line is readable by every local account.
         // A file made here is private for the same reason.
-        job.writes = [{ path: job.path, text: result.text }]
+        job.writes = [{ path: job.path, text: result.text, sum: read.fileSum }]
         // A provider that changed name is named in the harness's second file too.
         var followed = result.was && job.followPath !== ""
           ? Harness.follow(job.harness.id, read.follow, result.was, result.key) : ""
-        if (followed !== "") job.writes.push({ path: job.followPath, text: followed })
+        if (followed !== "") job.writes.push({ path: job.followPath, text: followed, sum: read.followSum })
         job.staged = []
         harnessWriteProc.next()
       }
@@ -2389,7 +2389,7 @@ Panel {
     function next() {
       var w = root.harnessJob.writes[root.harnessJob.staged.length / 4]
       text = w.text
-      command = ["sh", "-c", Harness.STAGE_SCRIPT, "_", w.path]
+      command = ["sh", "-c", Harness.STAGE_SCRIPT, "_", w.path, w.sum]
       running = true
     }
     stdout: StdioCollector {
@@ -2420,8 +2420,9 @@ Panel {
       left = left.filter(function(x) { return x !== "" })
       if (left.length > 0) Quickshell.execDetached(["rm", "-f", "--"].concat(left))
       root.harnessJob = null
-      root.harnessNote = job.harness.label + ": could not back up or write " +
-        job.writes[job.staged.length / 4].path + " — nothing changed"
+      root.harnessNote = job.harness.label + ": " + job.writes[job.staged.length / 4].path +
+        (code === 3 ? " was saved by something else since it was read — nothing written, try again"
+                    : ": could not back up or write it — nothing changed")
     }
   }
   Process {
@@ -2438,16 +2439,31 @@ Panel {
         root.harnessNote = job.note + ". The old file is kept beside it as .bak-local-ai."
         return
       }
-      // Which file failed, and whether those published before it were put back.
-      var failed = "", changed = []
+      // Which file failed, whether those published before it were put back,
+      // and which were saved by someone else meanwhile (left as they are).
+      var failed = "", changed = [], conflict = []
       String(harnessPublishOut.text).split("\n").forEach(function(l) {
         if (l.indexOf("failed ") === 0) failed = l.slice(7)
         else if (l.indexOf("changed ") === 0) changed.push(l.slice(8))
+        else if (l.indexOf("conflict ") === 0) conflict.push(l.slice(9))
       })
-      root.harnessNote = job.harness.label + ": could not write " + (failed || "a file") +
-        (changed.length === 0 ? " — nothing changed"
-          : ". " + changed.join(", ") + " was changed and could not be put back: its old text is in " +
-            changed.map(function(c) { return c + ".bak-local-ai" }).join(", "))
+      var bak = function(f) { return f + ".bak-local-ai" }
+      var note = job.harness.label + ": "
+      if (failed === "" && conflict.length > 0)
+        note += conflict.join(", ") + " changed while this was being written — nothing written, try again"
+      else {
+        note += "could not write " + (failed || "a file") +
+          (failed !== "" && conflict.indexOf(failed) !== -1 ? " (something else saved it meanwhile)" : "")
+        var kept = conflict.filter(function(c) { return c !== failed })
+        if (changed.length === 0 && kept.length === 0) note += " — nothing changed"
+        if (changed.length > 0)
+          note += ". " + changed.join(", ") + " was changed and could not be put back: its old text is in " +
+            changed.map(bak).join(", ")
+        if (kept.length > 0)
+          note += ". " + kept.join(", ") + " was saved by something else since and was left as it is; " +
+            "its text before this write is in " + kept.map(bak).join(", ")
+      }
+      root.harnessNote = note
     }
   }
 

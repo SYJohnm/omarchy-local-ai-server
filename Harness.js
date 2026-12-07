@@ -360,9 +360,14 @@ var READ_SCRIPT =
   'printf "\\n%s\\n" "$d"; curl -s --max-filesize 4194304 -m 3 "http://$1:$2/props" || true; ' +
   // A file that is not there reads as empty; one that is there and will not
   // read is a failure, or its providers would be written over as if it had none.
-  'printf "\\n%s\\n" "$d"; if [ -e "$3" ]; then cat -- "$3" || r=failed; fi; ' +
-  'printf "\\n%s\\n" "$d"; if [ -n "$4" ] && [ -e "$4" ]; then cat -- "$4" || r=failed; fi; ' +
-  'printf "\\n%s\\n%s" "$d" "$r"'
+  // Each file is read through a private copy, so the checksum printed at the
+  // end (`-` for no file) is of the very text printed; a write refuses a file
+  // that no longer matches it.
+  'printf "\\n%s\\n" "$d"; k3=-; if [ -e "$3" ]; then x=$(mktemp) && cat -- "$3" > "$x" && cat -- "$x" && ' +
+  'k3=$(cksum < "$x") || r=failed; rm -f -- "$x"; fi; ' +
+  'printf "\\n%s\\n" "$d"; k4=-; if [ -n "$4" ] && [ -e "$4" ]; then x=$(mktemp) && cat -- "$4" > "$x" && cat -- "$x" && ' +
+  'k4=$(cksum < "$x") || r=failed; rm -f -- "$x"; fi; ' +
+  'printf "\\n%s\\n%s\\n%s\\n%s" "$d" "$r" "$k3" "$k4"'
 
 // A harness write is staged first, every file of it, then published at once.
 //
@@ -371,31 +376,45 @@ var READ_SCRIPT =
 // is published unless the copy was made. Prints three lines: the file that
 // will be replaced (a target that is a link stays one: the file it names is
 // replaced), the staged text, and the staged copy ("" when there was no file).
-// An existing file's mode goes to the new text; a new file is 0600.
+// An existing file's mode goes to the new text; a new file is 0600. $2 is the
+// checksum READ_SCRIPT gave for the file the new text was made from (`-`:
+// none); a file that no longer matches it was saved meanwhile: exit 3.
 var STAGE_SCRIPT =
   'umask 077; t=; bt=; ok=; trap \'[ -n "$ok" ] || rm -f -- "$t" "$bt"\' EXIT; ' +
   'mkdir -p -- "$(dirname -- "$1")" || exit 1; f=$(readlink -f -- "$1") && [ -n "$f" ] || exit 1; ' +
   't=$(mktemp -- "$f.XXXXXX") && cat > "$t" || exit 1; ' +
   'if [ -e "$f" ]; then bt=$(mktemp -- "$1.bak-local-ai.XXXXXX") && cp -p -- "$f" "$bt" && ' +
-  'chmod --reference="$f" -- "$t" || exit 1; fi; ' +
+  'chmod --reference="$f" -- "$t" || exit 1; [ "$(cksum < "$bt")" = "$2" ] || exit 3; ' +
+  'else [ "$2" = - ] || exit 3; fi; ' +
   'ok=1; printf "%s\\n%s\\n%s\\n" "$f" "$t" "$bt"'
 
 // PUBLISH_SCRIPT: arguments in fours, one per staged file: the target as
-// given, then STAGE_SCRIPT's three lines. Each copy is moved to
-// <target>.bak-local-ai (a link there is replaced, not written through), then
-// the text over the file, in order. When one fails, the files already
-// published are put back from their copies (or removed, when there was none
-// before), whatever was not published is cleaned up, and it exits 1 printing
-// `failed <target>` and, for each one published before, `restored <target>`
-// or `changed <target>` when it could not be put back.
+// given, then STAGE_SCRIPT's three lines. A file someone saved since it was
+// staged is never written over: every target must still match its copy (or
+// still be absent) before any is replaced, and again right before its own
+// move. Each copy is then moved to <target>.bak-local-ai (a link there is
+// replaced, not written through), and the text over the file, in order. When
+// one fails, the files already published are put back from their copies (or
+// removed, when there was none before) -- only while they still hold what
+// this write put there. Whatever was not published is cleaned up. On failure
+// it exits 1, printing `failed <target>`, `restored <target>`, `changed
+// <target>` (could not be put back) or `conflict <target>` (saved by someone
+// else meanwhile, left as it is).
 var PUBLISH_SCRIPT =
   'umask 077; n=0; bad=0; ' +
+  // still as staged: the same text as its copy, or still not there
+  'same() { if [ -n "$4" ]; then cmp -s -- "$2" "$4"; else [ ! -e "$2" ]; fi; }; ' +
+  'clean() { while [ $# -ge 4 ]; do rm -f -- "$3" ${4:+"$4"}; shift 4; done; }; ' +
+  'check() { c=0; while [ $# -ge 4 ]; do same "$@" || { echo "conflict $1"; c=1; }; shift 4; done; return $c; }; ' +
+  'check "$@" || { clean "$@"; exit 1; }; ' +
   'pub() { while [ $# -ge 4 ]; do n=$((n+1)); ' +
-  'if [ $bad -eq 0 ]; then if { [ -z "$4" ] || mv -fT -- "$4" "$1.bak-local-ai"; } && mv -fT -- "$3" "$2"; ' +
-  'then :; else bad=$n; fi; fi; rm -f -- "$3" ${4:+"$4"}; shift 4; done; }; ' +
+  'if [ $bad -eq 0 ]; then if same "$@" && h=$(cksum < "$3") && eval "s$n=\\$h" && ' +
+  '{ [ -z "$4" ] || mv -fT -- "$4" "$1.bak-local-ai"; } && mv -fT -- "$3" "$2"; ' +
+  'then :; else same "$@" || echo "conflict $1"; bad=$n; fi; fi; rm -f -- "$3" ${4:+"$4"}; shift 4; done; }; ' +
   'back() { i=0; while [ $# -ge 4 ] && [ $((i+=1)) -lt $bad ]; do ' +
-  'if [ -n "$4" ]; then r=$(mktemp -- "$2.XXXXXX") && cp -p -- "$1.bak-local-ai" "$r" && mv -fT -- "$r" "$2"; ' +
-  'else rm -f -- "$2"; fi && echo "restored $1" || { rm -f -- "$r"; echo "changed $1"; }; shift 4; done; }; ' +
+  'eval "h=\\$s$i"; if [ "$(cksum < "$2" 2>/dev/null)" != "$h" ]; then echo "conflict $1"; ' +
+  'elif if [ -n "$4" ]; then r=$(mktemp -- "$2.XXXXXX") && cp -p -- "$1.bak-local-ai" "$r" && mv -fT -- "$r" "$2"; ' +
+  'else rm -f -- "$2"; fi; then echo "restored $1"; else rm -f -- "$r"; echo "changed $1"; fi; shift 4; done; }; ' +
   'pub "$@"; [ $bad -eq 0 ] && exit 0; ' +
   'i=0; for a in "$@"; do i=$((i+1)); [ $i -eq $(( (bad-1)*4+1 )) ] && echo "failed $a"; done; ' +
   'back "$@"; exit 1'
@@ -406,7 +425,7 @@ var PUBLISH_SCRIPT =
  * listed no model. `thinks`: the server says its model reasons and that the
  * reasoning can be turned off -- RustingStrata lists its effort levels with
  * the model, llama.cpp shows a template that reads `enable_thinking`.
- * @returns {{model: string, thinks: boolean, file: string, follow: string}|null}
+ * @returns {{model: string, thinks: boolean, efforts: string[], ctx: number, file: string, follow: string, fileSum: string, followSum: string}|null}
  */
 function splitRead(text) {
   var s = String(text || "")
@@ -414,7 +433,8 @@ function splitRead(text) {
   var mark = nl === 32 ? s.slice(0, 32) : ""
   if (!/^[0-9a-f]{32}$/.test(mark)) return null
   var parts = s.slice(33).split("\n" + mark + "\n")
-  if (parts.length !== 5 || parts[4] !== "ok") return null
+  var status = parts.length === 5 ? parts[4].split("\n") : []
+  if (status.length !== 3 || status[0] !== "ok" || !status[1] || !status[2]) return null
   var model = "", thinks = false, efforts = [], ctx = 0
   try {
     var first = JSON.parse(parts[0]).data[0]
@@ -425,7 +445,8 @@ function splitRead(text) {
   } catch (e) {}
   if (typeof model !== "string" || model === "") return null
   try { thinks = thinks || String(JSON.parse(parts[1]).chat_template || "").indexOf("enable_thinking") !== -1 } catch (e2) {}
-  return { model: model, thinks: thinks, efforts: efforts, ctx: ctx, file: parts[2], follow: parts[3] }
+  return { model: model, thinks: thinks, efforts: efforts, ctx: ctx, file: parts[2], follow: parts[3],
+           fileSum: status[1], followSum: status[2] }
 }
 
 if (typeof module !== "undefined") {

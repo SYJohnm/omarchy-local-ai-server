@@ -396,7 +396,10 @@ harness's file can hold API keys; a file created here is private (`0600`).
 When a rename touches pi's two files, both are prepared beside their targets
 before either is replaced; if the second cannot be put in place, the first is
 put back from its copy, and the panel names the file that failed (and any it
-could not put back, with the copy to recover it from).
+could not put back, with the copy to recover it from). A file saved by
+something else meanwhile is never written over: nothing is replaced if one
+changed after it was read, and a file is put back only while it still holds
+what this write put there; otherwise it is left as it is and named.
 
 A server that lists its effort levels with its model (RustingStrata) is
 declared to pi as a reasoning model, its levels as pi's thinking levels.

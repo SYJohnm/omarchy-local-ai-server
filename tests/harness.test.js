@@ -155,13 +155,19 @@ test("pi: its settings follow the provider to its new name", () => {
 
 // ---- Reading the server's reply and the user's files on one stream ----
 
+// The checksum READ_SCRIPT gives a file, `-` when there is none.
+function sumOf(file) {
+  const fs = require("node:fs"), { spawnSync } = require("node:child_process")
+  return fs.existsSync(file) ? spawnSync("cksum", { input: fs.readFileSync(file), encoding: "utf8" }).stdout.replace(/\n$/, "") : "-"
+}
+
 test("a server reply cannot pass part of itself off as the harness's file", () => {
   const mark = "0123456789abcdef0123456789abcdef", sep = "\n" + mark + "\n"
   const ok = '{"data":[{"id":"m"}]}'
   // the reply, what the server says of itself, the two files, and the word that every read worked
-  const whole = (reply, props, file) => mark + "\n" + reply + sep + props + sep + file + sep + sep + "ok"
+  const whole = (reply, props, file) => mark + "\n" + reply + sep + props + sep + file + sep + sep + "ok\n1 4\n-"
   assert.deepStrictEqual(Harness.splitRead(whole(ok, "", "file\n")),
-    { model: "m", thinks: false, efforts: [], ctx: 0, file: "file\n", follow: "" })
+    { model: "m", thinks: false, efforts: [], ctx: 0, file: "file\n", follow: "", fileSum: "1 4", followSum: "-" })
   // the old separator stays inside the reply, which is then not JSON
   assert.strictEqual(Harness.splitRead(whole(ok + "\n\x1e\n{}", "", "file")), null)
   // a reply that did guess the mark makes one part too many, in either answer
@@ -170,7 +176,8 @@ test("a server reply cannot pass part of itself off as the harness's file", () =
   assert.strictEqual(Harness.splitRead(ok), null)
   assert.strictEqual(Harness.splitRead(whole("{}", "", "file")), null)             // no model listed
   // a read that failed
-  assert.strictEqual(Harness.splitRead(whole(ok, "", "").replace(/ok$/, "failed")), null)
+  assert.strictEqual(Harness.splitRead(whole(ok, "", "").replace(/ok\n1 4\n-$/, "failed\n1 4\n-")), null)
+  assert.strictEqual(Harness.splitRead(whole(ok, "", "").replace(/\n1 4\n-$/, "")), null)   // no checksums: nothing to write against
 })
 
 test("a file that is there and cannot be read stops the write; one that is absent does not", async () => {
@@ -184,9 +191,11 @@ test("a file that is there and cannot be read stops the write; one that is absen
     execFile("sh", ["-c", Harness.READ_SCRIPT, "_", "127.0.0.1", String(srv.address().port), file, ""],
       (err, out) => done(Harness.splitRead(out))))
   try {
-    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, file: "", follow: "" })    // absent: an empty file to fill
+    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, file: "", follow: "",
+      fileSum: "-", followSum: "-" })                                              // absent: an empty file to fill
     fs.writeFileSync(file, "mine\n")
-    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, file: "mine\n", follow: "" })
+    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, file: "mine\n", follow: "",
+      fileSum: sumOf(file), followSum: "-" })
     fs.chmodSync(file, 0o000)
     assert.strictEqual(await read(), null)                                         // there, unreadable: nothing written
   } finally { srv.close(); fs.rmSync(dir, { recursive: true }) }
@@ -198,7 +207,7 @@ test("nothing is written over a file whose copy could not be made", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-write-"))
   const file = path.join(dir, "f"), bak = file + ".bak-local-ai"
   const write = (text = "new") => {
-    const s = spawnSync("sh", ["-c", Harness.STAGE_SCRIPT, "_", file], { input: text, encoding: "utf8" })
+    const s = spawnSync("sh", ["-c", Harness.STAGE_SCRIPT, "_", file, sumOf(file)], { input: text, encoding: "utf8" })
     if (s.status !== 0) return s.status
     return spawnSync("sh", ["-c", Harness.PUBLISH_SCRIPT, "_", file].concat(s.stdout.split("\n").slice(0, 3))).status
   }
@@ -243,8 +252,8 @@ test("a write of two files that fails on the second puts the first back", () => 
   const fs = require("node:fs"), os = require("node:os"), path = require("node:path")
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lai-pair-"))
   const one = path.join(dir, "a", "models.json"), two = path.join(dir, "b", "settings.json")
-  const stage = (file, text) => {
-    const s = spawnSync("sh", ["-c", Harness.STAGE_SCRIPT, "_", file], { input: text, encoding: "utf8" })
+  const stage = (file, text, sum = sumOf(file)) => {
+    const s = spawnSync("sh", ["-c", Harness.STAGE_SCRIPT, "_", file, sum], { input: text, encoding: "utf8" })
     assert.strictEqual(s.status, 0)
     return [file].concat(s.stdout.split("\n").slice(0, 3))
   }
@@ -262,7 +271,7 @@ test("a write of two files that fails on the second puts the first back", () => 
     assert.strictEqual(fs.readFileSync(one, "utf8"), "old one")
     assert.strictEqual(fs.readFileSync(two, "utf8"), "old two")
     assert.deepStrictEqual(fs.readdirSync(path.dirname(one)).sort(), ["models.json", "models.json.bak-local-ai"])
-    assert.deepStrictEqual(fs.readdirSync(path.dirname(two)).sort(), ["settings.json", "settings.json.bak-local-ai"])  // nothing staged left
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(two)), ["settings.json"])     // nothing staged left
 
     // a first file that was not there before is removed again
     fs.rmSync(one); fs.rmSync(one + ".bak-local-ai")
@@ -271,6 +280,43 @@ test("a write of two files that fails on the second puts the first back", () => 
     r = publish(args)
     assert.strictEqual(r.status, 1)
     assert.strictEqual(fs.existsSync(one), false)
+
+    // a file saved by someone else after it was read: not staged at all (exit 3), nothing left behind
+    fs.rmSync(one + ".bak-local-ai", { force: true })
+    const readSum = sumOf(one)
+    fs.writeFileSync(one, "saved after the read")
+    const s3 = spawnSync("sh", ["-c", Harness.STAGE_SCRIPT, "_", one, readSum], { input: "new one", encoding: "utf8" })
+    assert.strictEqual(s3.status, 3)
+    assert.strictEqual(fs.readFileSync(one, "utf8"), "saved after the read")
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(one)), ["models.json"])
+    // and one that appeared after it was read as absent
+    assert.strictEqual(spawnSync("sh", ["-c", Harness.STAGE_SCRIPT, "_", one, "-"], { input: "x" }).status, 3)
+
+    // a file saved by someone else after staging: nothing is published, nothing staged is left
+    fs.writeFileSync(one, "old one"); fs.rmSync(one + ".bak-local-ai", { force: true })
+    args = stage(one, "new one").concat(stage(two, "new two"))
+    fs.writeFileSync(one, "saved by the editor")
+    r = publish(args)
+    assert.strictEqual(r.status, 1)
+    assert.match(r.stdout, new RegExp("conflict " + one))
+    assert.strictEqual(fs.readFileSync(one, "utf8"), "saved by the editor")
+    assert.strictEqual(fs.readFileSync(two, "utf8"), "old two")
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(one)), ["models.json"])     // no copy moved in, nothing staged left
+
+    // the first saved by someone else while the second fails: the newer save is kept, not rolled back
+    const bin = path.join(dir, "bin"); fs.mkdirSync(bin)
+    fs.writeFileSync(path.join(bin, "mv"), '#!/bin/sh\nfor a; do last=$a; done\n' +
+      'if [ "$last" = "$SECOND" ]; then echo "saved meanwhile" > "$FIRST"; exit 1; fi\nexec /usr/bin/mv "$@"\n', { mode: 0o755 })
+    args = stage(one, "new one").concat(stage(two, "new two"))
+    r = spawnSync("sh", ["-c", Harness.PUBLISH_SCRIPT, "_"].concat(args),
+      { encoding: "utf8", env: Object.assign({}, process.env, { PATH: bin + ":" + process.env.PATH, FIRST: one, SECOND: fs.realpathSync(two) }) })
+    assert.strictEqual(r.status, 1)
+    assert.match(r.stdout, new RegExp("failed " + two))
+    assert.match(r.stdout, new RegExp("conflict " + one))
+    assert.doesNotMatch(r.stdout, /restored/)
+    assert.strictEqual(fs.readFileSync(one, "utf8"), "saved meanwhile\n")
+    assert.strictEqual(fs.readFileSync(one + ".bak-local-ai", "utf8"), "saved by the editor")    // its text before this write
+    assert.strictEqual(fs.readFileSync(two, "utf8"), "old two")
 
     // both go through: both published, both copies kept
     args = stage(one, "new one").concat(stage(two, "new two"))
@@ -283,7 +329,7 @@ test("a write of two files that fails on the second puts the first back", () => 
 
 test("omp is given the thinking switch only for a model the server says reasons", () => {
   const mark = "0123456789abcdef0123456789abcdef", sep = "\n" + mark + "\n"
-  const read = (models, props) => Harness.splitRead(mark + "\n" + models + sep + props + sep + sep + sep + "ok")
+  const read = (models, props) => Harness.splitRead(mark + "\n" + models + sep + props + sep + sep + sep + "ok\n-\n-")
   const plain = '{"data":[{"id":"m"}]}'
   // RustingStrata lists effort levels with the model; llama.cpp shows its template
   assert.strictEqual(read('{"data":[{"id":"m","meta":{"reasoning_effort":["off","low"]}}]}', "").thinks, true)
