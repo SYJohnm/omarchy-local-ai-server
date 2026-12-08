@@ -236,6 +236,23 @@ function set(profiles, backend, model, values) {
   return out
 }
 
+// A user edit, `live` being every tuning value now on screen. The common
+// profile is the shared baseline: seeded whole on the first edit, so another
+// build inherits it; later edits on a build store only what differs from it.
+// With no build (any engine but llama.cpp, or llama.cpp with none resolved)
+// the edit lands on the common profile itself, so it takes the whole live set:
+// a diff there would replace the profile with the one field that changed.
+function touch(profiles, backend, model, build, live) {
+  var existing = get(profiles, backend, model)
+  var hasTuning = false
+  if (existing) for (var k in existing) if (k !== "llamaBuild") hasTuning = true
+  var onBuild = build !== undefined && build !== null && String(build) !== ""
+  if (!hasTuning || !onBuild) profiles = set(profiles, backend, model, snapshot(live))
+  if (!onBuild) return profiles
+  var common = resolve(get(profiles, backend, model) || {})
+  return setFor(profiles, backend, model, build, diff(common, snapshot(live)))
+}
+
 function remove(profiles, backend, model) {
   var k = key(backend, model)
   var out = {}
@@ -289,6 +306,7 @@ if (typeof module !== "undefined") {
     FIELDS: FIELDS,
     key: key,
     snapshot: snapshot,
+    touch: touch,
     resolve: resolve,
     get: get,
     getFor: getFor,

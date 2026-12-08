@@ -170,3 +170,22 @@ test("setFieldFor writes where the build reads the field from", () => {
   assert.strictEqual(P.resolveFor(store, "llamacpp", "/m/a.gguf", "/b/llama").threads, "4")
   assert.strictEqual(P.get(store, "llamacpp", "/m/a.gguf").contextSize, "8192")
 })
+
+test("a second edit on a model with no build keeps the rest of its profile", () => {
+  const P = require("../Profiles.js")
+  const live = Object.assign(P.snapshot({}), { contextSize: "131072", cacheTypeK: "q4", modelAlias: "mine" })
+  let store = P.touch({}, "rustingstrata", "/m/q.gguf", "", live)
+  // the next edit (the MTP switch the panel makes on its own, or one by hand)
+  store = P.touch(store, "rustingstrata", "/m/q.gguf", "", Object.assign({}, live, { specType: "draft-mtp" }))
+  const p = P.get(store, "rustingstrata", "/m/q.gguf")
+  assert.strictEqual(p.contextSize, "131072")
+  assert.strictEqual(p.cacheTypeK, "q4")
+  assert.strictEqual(p.modelAlias, "mine")
+  assert.strictEqual(p.specType, "draft-mtp")
+
+  // on a build, only what differs from the common profile is stored there
+  store = P.touch(store, "llamacpp", "/m/q.gguf", "", live)
+  store = P.touch(store, "llamacpp", "/m/q.gguf", "/b/llama", Object.assign({}, live, { threads: "4" }))
+  assert.deepStrictEqual(P.getFor(store, "llamacpp", "/m/q.gguf", "/b/llama"), { threads: "4" })
+  assert.strictEqual(P.get(store, "llamacpp", "/m/q.gguf").contextSize, "131072")
+})

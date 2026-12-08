@@ -3328,18 +3328,8 @@ Panel {
   function touchTuning() {
     var model = root.currentModel()
     if (!root.settingsLoaded || root.applyingTuning || model === "") return
-    // The common profile is the shared baseline: seed it on the first edit so
-    // another build inherits these values; later edits on a build store only
-    // the fields that differ from it.
-    var existing = Profiles.get(root.profiles, root.backend, model)
-    var hasTuning = false
-    if (existing) for (var key in existing) if (key !== "llamaBuild") hasTuning = true
-    if (!hasTuning)
-      root.profiles = Profiles.set(root.profiles, root.backend, model, Profiles.snapshot(root))
-    var common = Profiles.resolve(Profiles.get(root.profiles, root.backend, model) || {})
     var build = root.profileBuildFor(model)
-    root.profiles = Profiles.setFor(root.profiles, root.backend, model, build,
-                                    Profiles.diff(common, Profiles.snapshot(root)))
+    root.profiles = Profiles.touch(root.profiles, root.backend, model, build, root)
     if (build !== "" && root.llamaBuild !== "")
       root.profiles = Profiles.setField(root.profiles, root.backend, model, "llamaBuild", root.llamaBuild)
     root.scheduleSettingsSave()
