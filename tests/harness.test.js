@@ -271,7 +271,8 @@ test("a write of two files that fails on the second puts the first back", () => 
     assert.strictEqual(fs.readFileSync(one, "utf8"), "old one")
     assert.strictEqual(fs.readFileSync(two, "utf8"), "old two")
     assert.deepStrictEqual(fs.readdirSync(path.dirname(one)).sort(), ["models.json", "models.json.bak-local-ai"])
-    assert.deepStrictEqual(fs.readdirSync(path.dirname(two)), ["settings.json"])     // nothing staged left
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(two)).sort(), ["settings.json", "settings.json.bak-local-ai"])  // nothing staged left
+    assert.strictEqual(fs.readFileSync(two + ".bak-local-ai", "utf8"), "old two")     // its copy is its current text
 
     // a first file that was not there before is removed again
     fs.rmSync(one); fs.rmSync(one + ".bak-local-ai")
@@ -317,6 +318,23 @@ test("a write of two files that fails on the second puts the first back", () => 
     assert.strictEqual(fs.readFileSync(one, "utf8"), "saved meanwhile\n")
     assert.strictEqual(fs.readFileSync(one + ".bak-local-ai", "utf8"), "saved by the editor")    // its text before this write
     assert.strictEqual(fs.readFileSync(two, "utf8"), "old two")
+
+    // a save that lands between the last check and the replacement: the exchange
+    // takes it out, sees it is not the text that was read, and puts it back
+    fs.writeFileSync(path.join(bin, "mv"), '#!/bin/sh\nfor a; do last=$a; done\n' +
+      'if [ "$1" = "--exchange" ] && [ "$last" = "$FIRST" ] && [ ! -e "$FIRST.done" ]; then : > "$FIRST.done"; echo "late save" > "$FIRST"; fi\n' +
+      'exec /usr/bin/mv "$@"\n', { mode: 0o755 })
+    fs.writeFileSync(one, "before"); fs.rmSync(one + ".bak-local-ai", { force: true })
+    args = stage(one, "new one").concat(stage(two, "new two"))
+    r = spawnSync("sh", ["-c", Harness.PUBLISH_SCRIPT, "_"].concat(args),
+      { encoding: "utf8", env: Object.assign({}, process.env, { PATH: bin + ":" + process.env.PATH, FIRST: fs.realpathSync(one) }) })
+    fs.rmSync(fs.realpathSync(one) + ".done")
+    assert.strictEqual(r.status, 1)
+    assert.match(r.stdout, new RegExp("conflict " + one))
+    assert.doesNotMatch(r.stdout, /kept/)                                            // what came back out was this write's own text
+    assert.strictEqual(fs.readFileSync(one, "utf8"), "late save\n")
+    assert.strictEqual(fs.readFileSync(two, "utf8"), "old two")                      // the second was never touched
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(one)).sort(), ["models.json", "models.json.bak-local-ai"])
 
     // both go through: both published, both copies kept
     args = stage(one, "new one").concat(stage(two, "new two"))

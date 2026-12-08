@@ -389,17 +389,24 @@ var STAGE_SCRIPT =
   'ok=1; printf "%s\\n%s\\n%s\\n" "$f" "$t" "$bt"'
 
 // PUBLISH_SCRIPT: arguments in fours, one per staged file: the target as
-// given, then STAGE_SCRIPT's three lines. A file someone saved since it was
-// staged is never written over: every target must still match its copy (or
-// still be absent) before any is replaced, and again right before its own
-// move. Each copy is then moved to <target>.bak-local-ai (a link there is
-// replaced, not written through), and the text over the file, in order. When
-// one fails, the files already published are put back from their copies (or
-// removed, when there was none before) -- only while they still hold what
-// this write put there. Whatever was not published is cleaned up. On failure
-// it exits 1, printing `failed <target>`, `restored <target>`, `changed
-// <target>` (could not be put back) or `conflict <target>` (saved by someone
-// else meanwhile, left as it is).
+// given, then STAGE_SCRIPT's three lines. A file someone else saves is never
+// lost, and nothing is deleted that is not known to be this write's own text:
+// - Every target must still match its copy (or still be absent) before any is
+//   replaced; otherwise nothing is published.
+// - A file is replaced by an atomic exchange (`mv --exchange`), not a move
+//   over it, after its copy went to <target>.bak-local-ai (a link there is
+//   replaced, not written through). What the exchange took out is then
+//   checked: if it is not the text that was read, someone saved in between,
+//   and a second exchange puts their save back. A new file goes in with
+//   `mv -n`, which never replaces one that appeared meanwhile.
+// - When one fails, those already published are put back the same way: the
+//   copy is exchanged in, and exchanged out again if what came out was not
+//   this write's text. A new file is moved aside, and back if it was not ours.
+// - A file that cannot be told to be ours is left beside its target.
+// On failure it exits 1, printing `failed <target>`, `restored <target>`,
+// `changed <target>` (could not be put back), `conflict <target>` (saved by
+// someone else meanwhile, their save in place) and `kept <path>` (a file
+// left beside it that may hold someone's save).
 var PUBLISH_SCRIPT =
   'umask 077; n=0; bad=0; ' +
   // still as staged: the same text as its copy, or still not there
@@ -407,14 +414,30 @@ var PUBLISH_SCRIPT =
   'clean() { while [ $# -ge 4 ]; do rm -f -- "$3" ${4:+"$4"}; shift 4; done; }; ' +
   'check() { c=0; while [ $# -ge 4 ]; do same "$@" || { echo "conflict $1"; c=1; }; shift 4; done; return $c; }; ' +
   'check "$@" || { clean "$@"; exit 1; }; ' +
+  'sum() { cksum < "$1" 2>/dev/null; }; ' +
+  // removes $1 only when it holds the text whose checksum is $2
+  'drop() { if [ "$(sum "$1")" = "$2" ]; then rm -f -- "$1"; else echo "kept $1"; fi; }; ' +
   'pub() { while [ $# -ge 4 ]; do n=$((n+1)); ' +
-  'if [ $bad -eq 0 ]; then if same "$@" && h=$(cksum < "$3") && eval "s$n=\\$h" && ' +
-  '{ [ -z "$4" ] || mv -fT -- "$4" "$1.bak-local-ai"; } && mv -fT -- "$3" "$2"; ' +
-  'then :; else same "$@" || echo "conflict $1"; bad=$n; fi; fi; rm -f -- "$3" ${4:+"$4"}; shift 4; done; }; ' +
-  'back() { i=0; while [ $# -ge 4 ] && [ $((i+=1)) -lt $bad ]; do ' +
-  'eval "h=\\$s$i"; if [ "$(cksum < "$2" 2>/dev/null)" != "$h" ]; then echo "conflict $1"; ' +
-  'elif if [ -n "$4" ]; then r=$(mktemp -- "$2.XXXXXX") && cp -p -- "$1.bak-local-ai" "$r" && mv -fT -- "$r" "$2"; ' +
-  'else rm -f -- "$2"; fi; then echo "restored $1"; else rm -f -- "$r"; echo "changed $1"; fi; shift 4; done; }; ' +
+  'if [ $bad -ne 0 ]; then rm -f -- "$3" ${4:+"$4"}; shift 4; continue; fi; ' +
+  'h=$(sum "$3"); eval "s$n=\\$h"; ' +
+  'if [ -z "$4" ]; then mv -nT -- "$3" "$2"; if [ -e "$3" ]; then echo "conflict $1"; rm -f -- "$3"; bad=$n; fi; ' +
+  'elif ! mv -fT -- "$4" "$1.bak-local-ai"; then rm -f -- "$3" "$4"; bad=$n; ' +
+  'elif ! mv --exchange -- "$3" "$2"; then rm -f -- "$3"; bad=$n; ' +
+  'elif cmp -s -- "$3" "$1.bak-local-ai"; then rm -f -- "$3"; ' +
+  'else echo "conflict $1"; bad=$n; if mv --exchange -- "$3" "$2"; then drop "$3" "$h"; else echo "kept $3"; fi; fi; ' +
+  'shift 4; done; }; ' +
+  'back() { i=0; while [ $# -ge 4 ] && [ $((i+=1)) -lt $bad ]; do eval "h=\\$s$i"; ' +
+  'if [ -n "$4" ]; then ' +
+  'if r=$(mktemp -- "$2.XXXXXX") && cp -p -- "$1.bak-local-ai" "$r" && mv --exchange -- "$r" "$2"; then ' +
+  'if [ "$(sum "$r")" = "$h" ]; then rm -f -- "$r"; echo "restored $1"; ' +
+  'else echo "conflict $1"; if mv --exchange -- "$r" "$2" && cmp -s -- "$r" "$1.bak-local-ai"; then rm -f -- "$r"; else echo "kept $r"; fi; fi; ' +
+  'else rm -f -- "$r"; echo "changed $1"; fi; ' +
+  'elif [ ! -e "$2" ]; then echo "restored $1"; ' +
+  'elif x=$(mktemp -u -- "$2.XXXXXX") && mv -nT -- "$2" "$x" && [ -e "$x" ]; then ' +
+  'if [ "$(sum "$x")" = "$h" ]; then rm -f -- "$x"; echo "restored $1"; ' +
+  'else echo "conflict $1"; mv -nT -- "$x" "$2"; [ -e "$x" ] && echo "kept $x"; fi; ' +
+  'else echo "changed $1"; fi; ' +
+  'shift 4; done; }; ' +
   'pub "$@"; [ $bad -eq 0 ] && exit 0; ' +
   'i=0; for a in "$@"; do i=$((i+1)); [ $i -eq $(( (bad-1)*4+1 )) ] && echo "failed $a"; done; ' +
   'back "$@"; exit 1'

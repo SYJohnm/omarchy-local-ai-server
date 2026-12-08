@@ -2441,11 +2441,12 @@ Panel {
       }
       // Which file failed, whether those published before it were put back,
       // and which were saved by someone else meanwhile (left as they are).
-      var failed = "", changed = [], conflict = []
+      var failed = "", changed = [], conflict = [], keptAside = []
       String(harnessPublishOut.text).split("\n").forEach(function(l) {
         if (l.indexOf("failed ") === 0) failed = l.slice(7)
         else if (l.indexOf("changed ") === 0) changed.push(l.slice(8))
         else if (l.indexOf("conflict ") === 0) conflict.push(l.slice(9))
+        else if (l.indexOf("kept ") === 0) keptAside.push(l.slice(5))
       })
       var bak = function(f) { return f + ".bak-local-ai" }
       var note = job.harness.label + ": "
@@ -2463,6 +2464,8 @@ Panel {
           note += ". " + kept.join(", ") + " was saved by something else since and was left as it is; " +
             "its text before this write is in " + kept.map(bak).join(", ")
       }
+      if (keptAside.length > 0)
+        note += ". Left beside it, possibly holding a save made meanwhile: " + keptAside.join(", ")
       root.harnessNote = note
     }
   }
