@@ -13,6 +13,47 @@
 > Autrement dit, « le relais est retiré » reste vrai, mais « le panneau ne lance
 > qu'un llama-server direct » ne l'est plus. README.md décrit les deux modes.
 
+## Strata (Niko1221) — ajouté (2026-12-11)
+
+Troisième moteur, distinct de RustingStrata et PolyStrata : la CLI upstream
+s'installe par utilisateur (`~/.local/bin/strata`) et sert un **run config** à
+la fois. Backend `strata` :
+
+- [x] **Modèles = run configs installés**, listés par `strata models list
+      --installed --json` (`models[].source_config`), pas par un scan de GGUFs.
+- [x] **Lancement** : `strata serve --profile <config> --host --port`, vérifié
+      par `serve --plan` sur le config de cette machine (même `model_name` que
+      `/health`). Le run config porte moteur, packs, tokenizer et réglages ;
+      la page Tuning ne garde donc que les variables d'environnement (les lignes
+      Context et Model alias y sont masquées, `strata serve` n'a pas de flag
+      pour elles).
+- [x] **Débit en direct** depuis le JSON `GET /metrics` : `live.state`
+      (`reading`/`generating`/`idle`), `tok_s`, `prefill_tok_s_mean`,
+      `prompt_read`/`prompt_total`. Pas de `/slots` utile.
+- [x] **Adoption** du serveur `strata launch` déjà sur 8080, reconnu par
+      `service: "strata"` dans `/health` ; le modèle rapporté sélectionne le
+      run config correspondant. Stop : `strata launch --stop` puis
+      `fuser -k -TERM <port>/tcp`. C'est le seul serveur adopté que le panneau
+      peut arrêter.
+- [ ] **Non testé de bout en bout dans le panneau** : le stop d'un serveur
+      adopté et le redémarrage (le serveur de la machine a seulement été arrêté
+      et relancé à la main via `strata launch`). À vérifier au premier usage.
+- [x] **Instances supplémentaires sur Strata** : `supportsMultiple` et
+      `EXTRA_ENGINES` incluent désormais `strata`. Une instance sur ce moteur
+      est lancée par `strata serve --profile <son run config>` (exec nu, sans
+      marqueur, comme le serveur principal), son sélecteur liste les run
+      configs installés (`strata models list`, scanné à la demande si le
+      backend principal n'est pas Strata), et sa page Tuning ne garde que les
+      variables d'environnement.
+- [ ] **Liste de modèles d'une instance llama.cpp sous le backend Strata** :
+      elle suit le backend principal, donc voit des run configs au lieu des
+      GGUFs. À faire si le besoin arrive : un scan GGUF parallèle.
+- [ ] **Débit en direct d'une instance Strata** : le poll par instance lit
+      `/slots` ; la chaîne `/metrics` n'existe que pour le serveur principal.
+      L'instance démarre, s'arrête et se surveille quand même.
+- [ ] `context_tokens` est `null` dans `models list` sur cette machine : la
+      description du modèle retombe sur le chemin du run config.
+
 ## RustingStrata et PolyStrata — ajoutés (2026-11-28)
 
 Deux backends à part entière, vérifiés sur la machine : RustingStrata sert une

@@ -1,7 +1,8 @@
 # Local AI Server
 
 An Omarchy bar widget that starts, stops and monitors a local inference server —
-**llama.cpp** (`llama-server`), **ollama**, **RustingStrata** or **PolyStrata** —
+**llama.cpp** (`llama-server`), **ollama**, **RustingStrata**, **PolyStrata**
+or upstream **Strata** —
 with live prompt and generation throughput in the bar. One chat backend runs at a time; picking another one
 while a server is running stops it first, then starts the new one as soon as it
 has a model to launch. A **System One** decision model runs *alongside* it, on
@@ -103,6 +104,7 @@ Everything auto-detects; the settings exist to override.
 | `systemoneModelsDir` | auto | Blank reuses the main model scan; set it to keep decision models apart. |
 | `strataBinary` | auto | RustingStrata's binary. Probes the checkout's `target/release`, `~/.local/bin` and `PATH`. |
 | `polyBinary` | auto | PolyStrata's `terminal/strata.py`. Its venv, engine, tokenizer tool and packs are found beside it. |
+| `strataCliBinary` | auto | Upstream Strata's `strata` launcher (`~/.local/bin`, `/usr/local/bin`, PATH). |
 | `memoryLimitGb` | — | Caps the memory of every server this widget starts. See *Memory cap*. |
 
 Selected model, tuning values, host and port are runtime state in
@@ -147,7 +149,9 @@ same Builds list. They are not run to be identified (there is nothing to read
 from them), but a copy found in a checkout under your home is held until you
 trust it, Start and Restart refuse it until then, and one whose files another
 account can rewrite is blocked. For PolyStrata that includes the engine and
-the Python of its venv.
+the Python of its venv. Upstream Strata does not go through that gate: its
+installer keeps the CLI in `~/.local/bin` and owns its engine components, so
+it is run as the user's own install rather than as a build under review.
 
 Without `bwrap` installed there is no safe way to identify an unvouched build,
 so those are listed unidentified rather than run unconfined. Each build is identified by
@@ -335,10 +339,12 @@ A model already assigned to another index is not offered again — two servers o
 one model would hold the weights twice and write the same prompt-cache files.
 
 An extra instance runs on llama.cpp unless another engine is chosen on its
-sheet while it is stopped: RustingStrata or PolyStrata, when the machine has
-them and their build is trusted. It is launched as the first server would be,
-from its model's own profile, in a unit named after its engine. ollama is not
-offered: it is one daemon over one model store. Two large models still have to
+sheet while it is stopped: RustingStrata, PolyStrata or Strata, when the
+machine has them and, for the two forks, their build is trusted. It is launched
+as the first server would be, from its model's own profile, in a unit named
+after its engine. A Strata instance's model is one of its installed run
+configs, picked from the same list the Strata backend's picker shows. ollama is
+not offered: it is one daemon over one model store. Two large models still have to
 fit on the card together.
 
 A single instance in llama.cpp's **router mode**, where one process
@@ -599,6 +605,32 @@ at launch:
   is reused when the model's **alias** matches its name — so set the alias to
   that name (`qwen36-hauhau`, say) rather than letting a second pack be built
   from the GGUF.
+
+## Strata
+
+Upstream [Strata](https://github.com/Niko1221/Strata) is a third engine, distinct
+from the two above. Its CLI installs per user (`~/.local/bin/strata`), keeps its
+engine components under `~/.local/share/strata`, and serves one **run config**
+at a time:
+
+* **Models are run configs.** The picker lists what `strata models list
+  --installed --json` reports — the configs its own setup wrote — rather than
+  GGUFs in `modelsDir`. Selecting one keeps its path; nothing is re-derived.
+* **Launch** is `strata serve --profile <config> --host <host> --port <port>`
+  under the transient unit. The config already names the engine, the packs, the
+  tokenizer and the tuning, so the Tuning page only carries environment
+  variables; tune the config with `strata launch`, not here.
+* **Live rate** comes from its JSON `GET /metrics`: the `live` block says
+  `reading` / `generating` / `idle`, with `tok_s`, `prefill_tok_s_mean` and the
+  prompt's `prompt_read` / `prompt_total`. There is no `/slots`.
+* **Adoption** works like the other engines, and is told apart by the `service`
+  field in `/health` (`"strata"`, where llama.cpp has none). A `strata launch`
+  server already on the port is adopted, and unlike other foreign servers it can
+  be stopped: `strata launch --stop` drains it, with the listener signalled as a
+  fallback. Restarting relaunches the config whose model name `/health`
+  reported.
+* No prompt-cache persistence and no build gate: the CLI is run as the user's
+  own install.
 
 ## Router mode
 

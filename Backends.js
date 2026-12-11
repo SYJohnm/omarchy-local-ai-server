@@ -79,6 +79,19 @@ function polyStrataBinaryCandidates(home) {
   ]
 }
 
+// Upstream Strata (github.com/Niko1221/Strata) is a Python CLI installed per
+// user by its own installer, over engine components it keeps under
+// ~/.local/share/strata. The launcher in ~/.local/bin is the one to run; PATH
+// covers a different prefix.
+function strataBinaryCandidates(home) {
+  var h = String(home || "")
+  return [
+    h + "/.local/bin/strata",
+    "/usr/local/bin/strata",
+    "/usr/bin/strata"
+  ]
+}
+
 // Places ollama keeps its model store, in priority order.
 //
 // Resolved from this static list rather than only from the running service's
@@ -264,7 +277,32 @@ var POLYSTRATA = {
   binaryCandidates: polyStrataBinaryCandidates
 }
 
-var BACKENDS = [LLAMA_CPP, OLLAMA, SYSTEMONE, RUSTINGSTRATA, POLYSTRATA]
+// Upstream Strata (Niko1221). One `strata serve --profile <run config>` per
+// model: the run config names the engine component, the packs, the tokenizer
+// and the model, and is what `strata launch` writes and tunes. Its run configs
+// are therefore the picker's models, passed through untouched -- the plugin
+// does not re-derive engine flags that already live in that file.
+var STRATA = {
+  id: "strata",
+  label: "Strata",
+  // The port its run configs use, and the one `strata launch` serves on.
+  defaultPort: 8080,
+  healthPath: "/health",
+  // {"status":"ok","service":"strata",...}: `service` tells it from a
+  // llama.cpp server, whose health has the same "status":"ok".
+  healthKey: "service",
+  // Its /metrics is a JSON document with a live block (state, tok_s,
+  // prefill_tok_s_mean, prompt_read/total), not /slots.
+  metricsMode: "strata",
+  // A model is a run config on disk, not a GGUF.
+  modelKind: "config",
+  // Tuning lives in the run config, so only the environment is left for the
+  // Tuning page to own.
+  features: ["envVars"],
+  binaryCandidates: strataBinaryCandidates
+}
+
+var BACKENDS = [LLAMA_CPP, OLLAMA, SYSTEMONE, RUSTINGSTRATA, POLYSTRATA, STRATA]
 
 // The KV cache types a backend accepts, or null when the shared list (which
 // comes from the chosen llama.cpp build) applies.
@@ -327,6 +365,11 @@ function isOwnServerReply(backendId, text) {
   try { body = JSON.parse(lines.join("\n").trim()) } catch (e) { return false }
   if (!body || typeof body !== "object") return false
   var key = get(backendId).healthKey
+  // Upstream Strata answers llama.cpp's `{"status":"ok"}` as well. Its
+  // `service` field names it, so no other backend may claim it: adopted as
+  // RustingStrata it would be watched with the wrong metrics and, worse, be
+  // impossible to stop from the panel.
+  if (String(body.service || "") === "strata" && String(backendId) !== "strata") return false
   return key ? body[key] !== undefined : true
 }
 
@@ -340,6 +383,11 @@ function loadedModelsUrl(backendId, host, port) {
 // ollama-only: the catalogue of pulled models.
 function tagsUrl(host, port) {
   return baseUrl(host, port) + "/api/tags"
+}
+
+// Upstream Strata's JSON telemetry: `engine` facts and a `live` block.
+function strataMetricsUrl(host, port) {
+  return baseUrl(host, port) + "/metrics"
 }
 
 // ---- Launch ----
@@ -522,6 +570,11 @@ function journalCommand(backendId, unitName, ownsUnit, tailLines) {
   var systemUnit = get(backendId).systemUnit
   if (systemUnit)
     return ["journalctl", "-u", String(systemUnit), "-f", "-n", tail, "-o", "cat"]
+  // An upstream Strata server this plugin adopted was started by `strata
+  // launch`, which logs to its own files rather than to journald. One writer at
+  // a time in practice; tail follows a second one when it appears.
+  if (String(backendId) === "strata")
+    return ["bash", "-lc", "tail -n " + tail + " -F \"$HOME\"/.local/state/strata/launch/*.server.log 2>/dev/null"]
   return null
 }
 
@@ -749,6 +802,79 @@ function polyStrataTokenizerArgs(script, model, alias) {
   return [paths.python, paths.tokenizerTool,
           "--gguf", String(model || ""),
           "--out", paths.packs + "/" + String(alias || "model")]
+}
+
+// ---- Upstream Strata launch ----
+
+// argv for the CLI front. The run config already names the engine, the model,
+// the packs and the tokenizer, so nothing here derives tuning flags; --host
+// and --port keep the panel's endpoint authoritative.
+function strataLaunchArgs(binary, configPath, host, port) {
+  return [String(binary || "strata"), "serve",
+          "--profile", String(configPath || ""),
+          "--host", String(host || "127.0.0.1"),
+          "--port", String(port || STRATA.defaultPort)]
+}
+
+// `strata models list --installed --json` as picker options. A config that is
+// listed but missing its files still appears: launching it is the CLI's call,
+// and hiding it would make an installed model silently vanish.
+function strataModelOptions(json) {
+  var data
+  try { data = typeof json === "string" ? JSON.parse(json) : json } catch (e) { return [] }
+  var list = (data && data.models) || []
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i] || {}
+    var path = String(m.source_config || "")
+    if (path === "") continue
+    var name = String(m.name || m.id || path.replace(/^.*\//, ""))
+    var detail = []
+    if (m.context_tokens) detail.push(m.context_tokens + " ctx")
+    if (m.component_status && m.component_status !== "present")
+      detail.push(String(m.component_status))
+    out.push({
+      value: path,
+      label: plain(name, 160),
+      description: plain(detail.join(" · ") || path, 200)
+    })
+  }
+  return out
+}
+
+// The live block of GET /metrics. One reader for the poll and for the tests:
+// state is "reading" (prefill), "generating", "idle" or "unloaded".
+function strataMetrics(text) {
+  var data
+  try { data = typeof text === "string" ? JSON.parse(String(text).trim()) : text } catch (e) { return null }
+  var live = data && data.live
+  if (!live || typeof live !== "object") return null
+  var engine = (data && data.engine) || {}
+  return {
+    state: String(live.state || ""),
+    queued: Number(live.queued) || 0,
+    tok_s: Number(live.tok_s) || 0,
+    prefill_tok_s: Number(live.prefill_tok_s_mean) || 0,
+    prompt_total: Number(live.prompt_total) || 0,
+    prompt_read: Number(live.prompt_read) || 0,
+    generated: Number(live.generated) || 0,
+    model: String(engine.model || ""),
+    context: Number(engine.context) || 0
+  }
+}
+
+// Stopping a server this plugin adopted rather than launched. `strata launch`
+// owns the one it started and drains it; a `strata serve` started by hand has
+// no owner to ask, so its listener is signalled instead. Both are best-effort:
+// a port already free is success.
+function strataStopCommand(binary, port) {
+  var n = parseInt(port, 10)
+  if (!isFinite(n) || n < 1) n = STRATA.defaultPort
+  // Single-quoted: the CLI path is a setting, and one with a space would
+  // otherwise split into a different command.
+  var cli = "'" + String(binary || "strata").replace(/'/g, "'\\''") + "'"
+  return cli + " launch --stop >/dev/null 2>&1; " +
+         "fuser -k -TERM " + n + "/tcp >/dev/null 2>&1; true"
 }
 
 // ---- Prompt cache ----
@@ -1018,12 +1144,18 @@ if (typeof module !== "undefined") {
     systemoneLaunchArgs: systemoneLaunchArgs,
     rustingStrataBinaryCandidates: rustingStrataBinaryCandidates,
     polyStrataBinaryCandidates: polyStrataBinaryCandidates,
+    strataBinaryCandidates: strataBinaryCandidates,
     rustingStrataLaunchArgs: rustingStrataLaunchArgs,
     polyStrataPaths: polyStrataPaths,
     engineGate: engineGate,
     polyStrataRunConfig: polyStrataRunConfig,
     polyStrataLaunchArgs: polyStrataLaunchArgs,
     polyStrataTokenizerArgs: polyStrataTokenizerArgs,
+    strataMetricsUrl: strataMetricsUrl,
+    strataLaunchArgs: strataLaunchArgs,
+    strataModelOptions: strataModelOptions,
+    strataMetrics: strataMetrics,
+    strataStopCommand: strataStopCommand,
     cacheTypesFor: cacheTypesFor,
     memoryProperties: memoryProperties,
     envPrefix: envPrefix,

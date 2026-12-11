@@ -114,6 +114,8 @@ Panel {
   // the probe looks in the checkouts as well as on PATH.
   readonly property string configuredStrataBinary: setting("strataBinary", "")
   readonly property string configuredPolyBinary: setting("polyBinary", "")
+  // Upstream Strata's CLI (`strata`), installed per user by its own installer.
+  readonly property string configuredStrataCliBinary: setting("strataCliBinary", "")
   // Memory cap, in GB, for every server this widget starts. Blank leaves the
   // unit uncapped. A model larger than the machine's RAM does not fail on its
   // own -- it swaps until the desktop stops answering -- so this is the one
@@ -261,6 +263,7 @@ Panel {
   property string detectedOllamaBinary: ""
   property string detectedStrataBinary: ""
   property string detectedPolyBinary: ""
+  property string detectedStrataCliBinary: ""
   // Model directories found by the capability probe. Read by the Model page
   // and by model discovery; persisted rather than re-derived every load.
   property var detectedModelDirs: []
@@ -274,11 +277,13 @@ Panel {
   readonly property string ollamaBinary: configuredOllamaBinary !== "" ? expandPath(configuredOllamaBinary) : detectedOllamaBinary
   readonly property string strataBinary: configuredStrataBinary !== "" ? expandPath(configuredStrataBinary) : detectedStrataBinary
   readonly property string polyBinary: configuredPolyBinary !== "" ? expandPath(configuredPolyBinary) : detectedPolyBinary
+  readonly property string strataCliBinary: configuredStrataCliBinary !== "" ? expandPath(configuredStrataCliBinary) : detectedStrataCliBinary
   readonly property string activeBinary:
     root.backend === "ollama" ? root.ollamaBinary
     : root.backend === "systemone" ? root.activeSystemoneBinary
     : root.backend === "rustingstrata" ? root.strataBinary
     : root.backend === "polystrata" ? root.polyBinary
+    : root.backend === "strata" ? root.strataCliBinary
     : root.launchLlamaBinary
   // The model the current backend would launch. System One keeps its own
   // selection because the chat model list can point at a different file.
@@ -448,10 +453,19 @@ Panel {
   // ---- Discovered models ----
 
   property var modelOptions: []
+  // Upstream Strata's installed run configs, listed by its own CLI. The
+  // primary's picker reads them through modelOptions when Strata is the
+  // backend; instances running the Strata engine read this list whatever
+  // the primary's backend is.
+  property var strataConfigs: []
   property var pendingModelFiles: []
   property var visionDirs: ({})
   property var mtpDirs: ({})
   property string selectedModel: ""
+  // The model name an adopted upstream Strata server reports, held until its
+  // run configs have been listed: the scan is what can turn a name into the
+  // config the picker selects.
+  property string pendingStrataModel: ""
   property bool scanning: false
   // Bumped on every scan so a late result cannot overwrite a newer list.
   property int scanGen: 0
@@ -902,6 +916,11 @@ Panel {
   function builtinAvailable(id) {
     var row = root.builtinRowSpec(id)
     if (!row) return false
+    // Upstream Strata's tuning lives in the run config `strata launch` writes;
+    // `strata serve` takes no flag for it, so these two rows would edit a
+    // value that never reaches the server.
+    if (root.backendSpec.modelKind === "config" && (id === "ctxSize" || id === "modelAlias"))
+      return false
     return row.feature === "" || Backends.supports(root.backend, row.feature)
   }
 
@@ -1110,6 +1129,7 @@ Panel {
     // Its --help is the binary running as the user, outside the probe's
     // sandbox: not before the build may be launched.
     if (root.backend !== "rustingstrata" && root.backend !== "polystrata" &&
+        root.backend !== "strata" &&
         !Backends.catalogueAllowed(root.backend, root.llamaBuilds, binary)) {
       root.paramCatalogue = []
       root.catalogueLoading = false
@@ -1119,7 +1139,8 @@ Panel {
     // list. Running these engines' help through it would invent rows, and an
     // invented row that takes a built-in control over is a flag the engine
     // never sees. The "Paste args" row passes anything verbatim instead.
-    if (root.backend === "rustingstrata" || root.backend === "polystrata") {
+    if (root.backend === "rustingstrata" || root.backend === "polystrata" ||
+        root.backend === "strata") {
       root.paramCatalogue = []
       root.catalogueLoading = false
       return
@@ -1214,8 +1235,11 @@ Panel {
   property bool takingOver: false
 
   // Stopping is ours to do whenever we launched the process; an externally
-  // managed one is not.
-  readonly property bool canStop: root.running && !(root.adopted && !root.ownsUnit)
+  // managed one is not. Upstream Strata is the exception: `strata launch`
+  // owns its server in the same user session and can drain it, and a hand-run
+  // `strata serve` can be signalled, so both are stoppable from here.
+  readonly property bool canStop: root.running &&
+    (!(root.adopted && !root.ownsUnit) || root.backend === "strata")
   // Takeover is only meaningful when something we do not control is in the way.
   readonly property bool canTakeOver: root.running && root.adopted && !root.ownsUnit &&
                                       root.backendSpec.systemUnit !== undefined
@@ -1265,7 +1289,10 @@ Panel {
   function engineOf(index) { return Instances.backendOf(root.backend, Number(index), root.instanceEngines) }
   // The engines an extra instance can be given here: the ones this machine has.
   readonly property var extraEngineChoices: Instances.EXTRA_ENGINES.filter(function(id) {
-    return id === "llamacpp" || (id === "rustingstrata" ? root.strataBinary !== "" : root.polyBinary !== "") })
+    return id === "llamacpp"
+      || (id === "rustingstrata" ? root.strataBinary !== ""
+        : id === "strata" ? root.strataCliBinary !== ""
+        : root.polyBinary !== "") })
   // Only while it is stopped: a unit is named after its engine, so a server
   // left running under the old name would be one nothing lists any more.
   function setInstanceEngine(index, id) {
@@ -1294,9 +1321,13 @@ Panel {
   // "" when the engine may be launched; otherwise why not.
   function extraEngineHold(id) {
     if (id === "llamacpp") return ""
-    var path = id === "rustingstrata" ? root.strataBinary : root.polyBinary
+    var path = id === "rustingstrata" ? root.strataBinary
+      : id === "strata" ? root.strataCliBinary : root.polyBinary
     var label = Backends.get(id).label
     if (path === "") return label + " was not found on this machine"
+    // Upstream Strata keeps its engine components under its own data dir, and
+    // the panel runs the primary ungated, so there is no trust check to wait for.
+    if (id === "strata") return ""
     for (var i = 0; i < root.engineBuilds.length; i++)
       if (root.engineBuilds[i].path === path)
         return root.engineBuilds[i].missing ? label + " is not trusted yet — trust it in Settings › Builds" : ""
@@ -1404,14 +1435,35 @@ Panel {
   function instanceModelOptions(index) {
     var current = String(root.instanceModels[String(index)] || "")
     var out = []
-    for (var i = 0; i < root.activeModelOptions.length; i++) {
-      var option = root.activeModelOptions[i]
+    // The Strata engine serves run configs, not GGUF files, so its picker
+    // lists what `strata models list` reports.
+    var source = root.engineOf(index) === "strata" ? root.strataConfigs : root.activeModelOptions
+    for (var i = 0; i < source.length; i++) {
+      var option = source[i]
       var value = String(option.value)
       if (value !== current && root.modelClaimedBy(index, value) !== -1) continue
       out.push(option)
     }
     return out
   }
+
+  // Run configs for instances on the Strata engine, listed by the CLI the
+  // same way the primary's scan gets them. On demand: only when an instance
+  // runs Strata, and only when the primary is not already listing them (the
+  // backend-strata scan mirrors the same list into strataConfigs).
+  function scanStrataConfigs() {
+    if (root.backend === "strata" || root.strataCliBinary === "" ||
+        root.strataConfigs.length > 0 || strataModelsScan.running) return
+    var any = false
+    for (var k in root.instanceEngines)
+      if (root.instanceEngines[k] === "strata") { any = true; break }
+    if (!any) return
+    strataModelsScan.gen = root.scanGen
+    strataModelsScan.command = [root.strataCliBinary, "models", "list", "--installed", "--json"]
+    strataModelsScan.running = false
+    strataModelsScan.running = true
+  }
+  onInstanceEnginesChanged: root.scanStrataConfigs()
 
   // Build choices for an extra instance, in the same shape and order as the
   // primary's picker.
@@ -1464,6 +1516,14 @@ Panel {
     { field: "extraArgs",   label: "Extra args",  top: 0,       tip: "Arguments added to the launch line as written" },
     { field: "extraEnv",    label: "Environment", top: 0,       tip: "NAME=value pairs for the server process; CUDA_VISIBLE_DEVICES=-1 hides the GPU, so a CPU-only model holds no VRAM at all" }
   ]
+
+  // Upstream Strata's tuning lives in its run config, and `strata serve` takes
+  // no flag for it: beside such an engine only the environment reaches the
+  // server, and the other rows would edit values nothing reads.
+  readonly property var tunedInstanceRows:
+    Backends.get(root.tuneBackend).modelKind === "config"
+      ? root.instanceTuningRows.filter(function(r) { return r.field === "extraEnv" })
+      : root.instanceTuningRows
 
   // The companion's own tuning, in the "systemone" profile namespace that
   // InstanceRunner already resolves for it. Kept apart from the chat side on
@@ -1646,7 +1706,8 @@ Panel {
     // here would mean stopping the chat server to gain it.
     systemone: false,
     rustingstrata: root.strataBinary !== "",
-    polystrata: root.polyBinary !== ""
+    polystrata: root.polyBinary !== "",
+    strata: root.strataCliBinary !== ""
   }, root.capabilitiesProbed)
 
   // A saved backend that is not installed here (settings copied from another
@@ -1863,6 +1924,12 @@ Panel {
       // is the same whatever changed. An adopted server's config is unknown
       // (hash ""), which must not read as changed.
       ? root.runningConfigHash !== "" && root.polyConfigHash() !== root.runningConfigHash
+      : root.backend === "strata"
+      // Its tuning is the run config on disk, which the plugin does not
+      // rewrite. What it can tell is that a different config is selected: the
+      // health model name is what the previous launch reported.
+      ? root.runningModel !== "" && root.selectedModelLabel !== "" &&
+        root.selectedModelLabel !== root.runningModel
       : root.backend === "rustingstrata"
       ? root.runningArgs.length > 1 && root.hardware !== null &&
         JSON.stringify(root.currentLaunchArgs().slice(1)) !== JSON.stringify(root.runningArgs.slice(1))
@@ -1929,6 +1996,12 @@ Panel {
                                             root.strataTuningCfg(model))
   }
 
+  // Upstream Strata: the model is a run config, and the CLI derives every
+  // engine flag from it.
+  function strataCliArgs(model, port) {
+    return Backends.strataLaunchArgs(root.strataCliBinary, model, root.host, port)
+  }
+
   // The run config PolyStrata's front reads. Its tuning is in this file rather
   // than in argv, which is why the restart check fingerprints it (polyConfigHash)
   // instead of comparing the launch line as the other backends do.
@@ -1969,6 +2042,8 @@ Panel {
       return root.rustingStrataArgs(root.launchModel, root.port)
     if (root.backend === "polystrata")
       return Backends.polyStrataLaunchArgs(root.polyBinary, root.host, root.port, root.polyConfigPath)
+    if (root.backend === "strata")
+      return root.strataCliArgs(root.launchModel, root.port)
     if (root.backend === "llamacpp" && root.routerMode)
       return ModelsIni.routerLaunchArgs(root.launchLlamaBinary, root.host, root.port, root.routerPresetPath, { extraPieces: root.extraArgTokens() })
     return root.buildLlamaArgs()
@@ -2493,8 +2568,24 @@ Panel {
     onTriggered: {
       if (serverStatsProc.running) return
       var args = ["sh", "-c", Instances.STATS_SCRIPT, "_", root.host]
-      for (var i = 0; i < root.allStates.length; i++)
-        args.push(String(root.allStates[i].port), String(root.allStates[i].model || ""))
+      for (var i = 0; i < root.allStates.length; i++) {
+        var state = root.allStates[i]
+        var modelPath = String(state.model || "")
+        // Strata reports its model name as runningModel, but the stats reader
+        // needs the matched run config to resolve the actual weight file.
+        if (i === 0 && root.backend === "strata") {
+          modelPath = ""
+          for (var m = 0; m < root.modelOptions.length; m++) {
+            var option = root.modelOptions[m]
+            if (option.label === root.runningModel || option.value === root.runningModel) {
+              modelPath = option.value
+              break
+            }
+          }
+          if (modelPath === "") modelPath = root.selectedModel
+        }
+        args.push(String(state.port), modelPath)
+      }
       serverStatsProc.command = args
       serverStatsProc.running = true
     }
@@ -2831,34 +2922,18 @@ Panel {
     }
   }
 
-  // The part of a server's model on the GPU (Instances.gpuShare), from its
-  // own launch setting: the decision model's, the first server's live one, or
-  // an extra instance's profile.
-  function shareOf(snap, stat) {
-    var s = snap || {}
-    var isDecision = Number(s.index) === -1
-    var index = Math.max(0, Number(s.index) || 0)
-    var backendId = isDecision ? "llamacpp" : root.engineOf(index)
-    var model = String(s.model || "")
-    var ngl = !Backends.supports(backendId, "ngl") ? ""
-      : isDecision ? root.decisionTuning.gpuLayers
-      : index === 0 ? root.gpuLayers
-      : Profiles.resolveFor(root.profiles, backendId, model, String(root.instanceBuilds[String(index)] || "")).gpuLayers
-    var geo = root.modelGeometry[model]
-    return Instances.gpuShare(String(ngl), geo ? geo.block_count : 0,
-                              stat ? stat.vramMb : -1, stat ? stat.fileBytes : 0)
-  }
-
-  // Two small drawings for a server that is up, on its sheet and in the bar's
-  // card: the layers of the model with the part on the GPU lit, and a meter --
-  // VRAM held against the card's, processors used against the machine's,
-  // speed against the server's own best.
+  // Resource meters share the same process-tree stats on every backend: actual
+  // VRAM and host RAM occupied, plus generation against this server's recent
+  // peak. They are resource use, not the model's offloaded-layer percentage.
   component ServerGauges: RowLayout {
     id: gauges
     property var snap: ({})
     readonly property var stat: root.serverStats[String(gauges.snap.port)] || null
-    readonly property real share: root.shareOf(gauges.snap, gauges.stat)
     readonly property real tg: Number(gauges.snap.tokensPerSec) || 0
+    readonly property real vramPart: root.hardware && root.hardware.vramMb > 0 && gauges.stat
+      ? gauges.stat.vramMb / root.hardware.vramMb : -1
+    readonly property real ramPart: root.hardware && root.hardware.ramMb > 0 && gauges.stat
+      ? gauges.stat.rssMb / root.hardware.ramMb : -1
     visible: !!gauges.snap.running && gauges.stat !== null
     Layout.fillWidth: true
     Layout.topMargin: Style.space(3)
@@ -2872,8 +2947,8 @@ Panel {
         model: 4
         Rectangle {
           required property int index
-          // Lit from the bottom up, as layers are offloaded.
-          readonly property bool lit: gauges.share >= 0 && (4 - index) <= Math.ceil(gauges.share * 4 - 0.001)
+          readonly property bool lit: gauges.vramPart >= 0 &&
+            (4 - index) <= Math.ceil(Math.min(1, gauges.vramPart) * 4 - 0.001)
           width: Style.space(14); height: Style.space(3)
           radius: 1
           color: lit ? Commons.Color.accent : "transparent"
@@ -2885,7 +2960,7 @@ Panel {
     }
     PanelText {
       Layout.alignment: Qt.AlignVCenter
-      text: gauges.share < 0 ? "GPU ?" : "GPU " + Math.round(gauges.share * 100) + "%"
+      text: gauges.vramPart < 0 ? "VRAM ?" : "VRAM " + Math.round(Math.min(1, gauges.vramPart) * 100) + "%"
       font.pixelSize: root.fontSizeSmall
       font.features: root.tabularFigures
       opacity: 0.7
@@ -2894,16 +2969,13 @@ Panel {
     Column {
       spacing: Style.space(2)
       Repeater {
-        // Labels only: with the values in the model every bar was rebuilt on
-        // each new value and could not ease to it.
-        model: ["VRAM", "CPU", "t/s"]
+        // Labels only: the values update independently so each bar can ease.
+        model: ["RAM", "t/s"]
         Row {
           id: gaugeBar
           required property string modelData
-          readonly property real part: gaugeBar.modelData === "VRAM"
-              ? (root.hardware && root.hardware.vramMb > 0 && gauges.stat && gauges.stat.vramMb > 0
-                 ? gauges.stat.vramMb / root.hardware.vramMb : 0)
-            : gaugeBar.modelData === "CPU" ? (gauges.stat && gauges.stat.cpu > 0 ? gauges.stat.cpu : 0)
+          readonly property real part: gaugeBar.modelData === "RAM"
+            ? gauges.ramPart
             : (gauges.tg > 0 ? gauges.tg / (root.ratePeaks[gauges.snap.port] || gauges.tg) : 0)
           spacing: Style.space(4)
           PanelText {
@@ -4403,7 +4475,7 @@ Panel {
     // so those commands are the obvious next step when they are needed.
     function diagnose(): string {
       return JSON.stringify({
-        plugin: { id: root.moduleName, version: "3.11.0" },
+        plugin: { id: root.moduleName, version: "3.12.0" },
         at: new Date().toISOString(),
         // Whether the probes that gate a launch have finished. A "nothing
         // happens when I press Start" question is usually one of these.
@@ -4543,6 +4615,10 @@ Panel {
       // backend is offered at all.
       "for b in " + Backends.polyStrataBinaryCandidates(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
       "  [ -f \"$b\" ] && [ -x \"$(dirname \"$b\")/.venv/bin/python\" ] && { echo \"poly=$b\"; break; }; done; " +
+      // Upstream Strata installs its own `strata` launcher in ~/.local/bin.
+      "for b in " + Backends.strataBinaryCandidates(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
+      "  [ -x \"$b\" ] && { echo \"strata=$b\"; break; }; done; " +
+      "command -v strata >/dev/null 2>&1 && echo \"stratapath=$(command -v strata)\"; " +
       "for d in " + Backends.ggufSearchDirs(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
       "  [ -d \"$d\" ] && echo \"dir=$d\"; done"]
     stdout: StdioCollector {
@@ -4565,6 +4641,8 @@ Panel {
           else if (key === "rust" && root.detectedStrataBinary === "") root.detectedStrataBinary = value
           else if (key === "rustpath" && root.detectedStrataBinary === "") root.detectedStrataBinary = value
           else if (key === "poly" && root.detectedPolyBinary === "") root.detectedPolyBinary = value
+          else if (key === "strata" && root.detectedStrataCliBinary === "") root.detectedStrataCliBinary = value
+          else if (key === "stratapath" && root.detectedStrataCliBinary === "") root.detectedStrataCliBinary = value
           else if (key === "dir") dirs.push(value)
         }
         // No systemd, or a manager too old to report it: fall back to the
@@ -4627,6 +4705,11 @@ Panel {
   }
   onStrataBinaryChanged: if (root.capabilitiesProbed) root.probeEngineGate()
   onPolyBinaryChanged: if (root.capabilitiesProbed) root.probeEngineGate()
+  onStrataCliBinaryChanged: {
+    if (!root.capabilitiesProbed) return
+    if (root.backend === "strata") root.refreshModels()
+    else root.scanStrataConfigs()
+  }
 
   Process {
     id: buildsProbe
@@ -4770,8 +4853,11 @@ Panel {
       roots.push({
         type: "dir",
         path: "ollama",
-        name: "ollama",
-        subtitle: "shared store",
+        // Upstream Strata's run configs are not under any searched folder:
+        // they come from its own CLI. Say what they are rather than calling
+        // them ollama's shared store.
+        name: root.backend === "ollama" ? "ollama" : root.backendSpec.label,
+        subtitle: root.backend === "ollama" ? "shared store" : "installed",
         count: loose.length,
         children: looseChildren
       })
@@ -4861,6 +4947,22 @@ Panel {
       root.refreshSystemoneModels()
       return
     }
+    if (root.backend === "strata") {
+      // The models are the run configs the CLI has installed, not GGUF files
+      // in a folder. `strata models list` is the only thing that knows where
+      // its remembered install directory is.
+      if (root.strataCliBinary === "") {
+        root.modelOptions = []
+        root.scanning = false
+        return
+      }
+      root.scanning = true
+      strataModelsScan.command = [root.strataCliBinary, "models", "list", "--installed", "--json"]
+      strataModelsScan.gen = root.scanGen
+      strataModelsScan.running = false
+      strataModelsScan.running = true
+      return
+    }
     if (root.backend === "ollama") {
       root.scanning = true
       // Resolved from ollama's store on disk, not from /api/tags.
@@ -4938,6 +5040,26 @@ Panel {
         root.systemoneScannedOptions = opts
         root.systemoneScanning = false
         root.validateSystemoneModel()
+      }
+    }
+  }
+
+  // Upstream Strata's installed run configs, listed by its own CLI.
+  Process {
+    id: strataModelsScan
+    property int gen: 0
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (strataModelsScan.gen !== root.scanGen) return
+        var options = Backends.strataModelOptions(text)
+        // Instances running the Strata engine read this list for their pickers.
+        root.strataConfigs = options
+        if (root.backend !== "strata") return
+        root.modelOptions = options
+        root.scanning = false
+        root.validateSelection()
+        root.applyPendingStrataModel()
       }
     }
   }
@@ -5174,6 +5296,21 @@ Panel {
     }
   }
 
+  // Point the picker at the run config whose model name an adopted server
+  // reports: a restart then relaunches that one, not the list's first entry.
+  function applyPendingStrataModel() {
+    if (root.pendingStrataModel === "" || root.backend !== "strata") return
+    var wanted = root.pendingStrataModel
+    root.pendingStrataModel = ""
+    for (var i = 0; i < root.modelOptions.length; i++) {
+      if (root.modelOptions[i].label === wanted || root.modelOptions[i].value === wanted) {
+        root.selectModel(root.modelOptions[i].value)
+        return
+      }
+    }
+  }
+  onModelOptionsChanged: root.applyPendingStrataModel()
+
   // ---- Server lifecycle ----
 
   function toggleServer() {
@@ -5242,6 +5379,20 @@ Panel {
       Quickshell.execDetached(["pkill", "-f", root.procMarker])
   }
 
+  // Health names the model but not the run config, so the matching config is
+  // selected once the list arrives (pendingStrataModel).
+  function adoptStrataModel(reply) {
+    var lines = String(reply || "").split("\n")
+    lines.pop()
+    var body = null
+    try { body = JSON.parse(lines.join("\n").trim()) } catch (e) { return }
+    var name = String((body && body.model) || "")
+    if (name === "") return
+    root.runningModel = name
+    root.pendingStrataModel = name
+    root.applyPendingStrataModel()
+  }
+
   // A detached server outlives this widget on purpose, so a fresh instance
   // must reclaim it rather than showing a stale "Stopped". Health is checked
   // before claiming, so a dead marker process never reads as running.
@@ -5270,6 +5421,9 @@ Panel {
         root.running = true
         root.adopted = true
         root.healthUrl = Backends.healthUrl(root.backend, root.host, root.port)
+        // Upstream Strata: health names the model, so the picker can follow it
+        // instead of sitting on whatever config was selected last time.
+        if (root.backend === "strata") root.adoptStrataModel(text)
         // Adopted, not launched: it is running whatever it was started with,
         // which is not necessarily the build or the tuning configured now.
         // Recorded as its own kind so that difference is never a mystery.
@@ -5635,11 +5789,19 @@ Panel {
       var rsEnv = root.envScriptPrefix()
       script = (rsEnv !== "" ? rsEnv + " " : "") +
         "exec -a " + root.procMarker + " " + rsArgs.map(root.shellQuote).join(" ")
+    } else if (root.backend === "strata") {
+      // The run config already carries the engine, the packs, the tokenizer
+      // and the tuning `strata launch` wrote; the plugin only names the
+      // endpoint. Renaming argv[0] would break the launcher's own re-exec, so
+      // this goes through the unit rather than the marker.
+      var upArgs = root.strataCliArgs(root.launchModel, root.port)
+      var upEnv = root.envScriptPrefix()
+      script = (upEnv !== "" ? upEnv + " " : "") +
+        "exec " + upArgs.map(root.shellQuote).join(" ")
     } else if (root.backend === "polystrata") {
       // Three steps, because this engine needs more than a command line: the
       // run config naming the engine and its flags, a tokenizer pack beside
       // the model's GGUF, and only then the front that serves the API.
-      //
       // The pack is built once per alias and reused -- including one the
       // project's own setup already made, which is why the alias is what names
       // it. Generating it takes a pass over the GGUF, so it is skipped when it
@@ -5740,7 +5902,11 @@ Panel {
                                                   Backends.memoryProperties(root.memoryLimitGb))
     root.ownsUnit = root.hasSystemdRun
     // The router loads whatever a request asks for, so nothing is loaded yet.
-    root.runningModel = root.routerMode ? "" : root.launchModel
+    // upstream Strata reports its model name on /health, so that is what the
+    // comparison against a running server uses.
+    root.runningModel = root.routerMode ? ""
+      : root.backend === "strata" ? root.selectedModelLabel
+      : root.launchModel
     root.routerLoadedSeen = ""
     root.runningConfigHash = root.backend === "ollama" ? root.ollamaConfigHash()
       : root.backend === "polystrata" ? root.polyConfigHash() : ""
@@ -6101,6 +6267,20 @@ Panel {
     slotAutosaveTimer.stop()
     stopMetrics()
 
+    // An adopted upstream Strata server is not ours to kill with systemd: its
+    // CLI drains it, or its listener is signalled. Either way the stop is
+    // waited on before finishStop, so a restart cannot bind while the old one
+    // is still draining.
+    if (root.backend === "strata" && root.adopted && !root.ownsUnit) {
+      root.expectedStop = true
+      root.stopping = true
+      strataExternalStop.command = ["bash", "-lc",
+        Backends.strataStopCommand(root.strataCliBinary, root.port)]
+      strataExternalStop.running = false
+      strataExternalStop.running = true
+      return
+    }
+
     // Stop pressed while the pre-launch sweep is still running: let the
     // sweep finish the cleanup it already started, but onExited must not
     // launch afterwards.
@@ -6400,6 +6580,7 @@ Panel {
   //     request instead of a live sweep.
   function startMetrics() {
     if (root.backendSpec.metricsMode === "slots") slotsPollTimer.restart()
+    if (root.backendSpec.metricsMode === "strata") strataPollTimer.restart()
     if (root.backendSpec.metricsMode === "log") psPollTimer.restart()
     if (root.routerMode) routerPollTimer.restart()
     // Liveness, not readiness. This is the one path every running server
@@ -6420,6 +6601,7 @@ Panel {
 
   function stopMetrics() {
     slotsPollTimer.stop()
+    strataPollTimer.stop()
     psPollTimer.stop()
     routerPollTimer.stop()
     unitWatchTimer.stop()
@@ -6484,6 +6666,52 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.handleSlotsResponse(text)
+    }
+  }
+
+  // Upstream Strata publishes its live state as JSON on /metrics, so one
+  // request says both what it is doing and how fast. Twice a second when the
+  // panel is open is the same cadence the bar needs.
+  Timer {
+    id: strataPollTimer
+    interval: root.opened ? 500 : 2000
+    repeat: true
+    onTriggered: if (root.running && !strataMetricsProc.running) strataMetricsProc.running = true
+  }
+
+  Process {
+    id: strataMetricsProc
+    command: ["curl", "-s"].concat(Backends.bodyCap, ["-m", "2",
+      Backends.strataMetricsUrl(root.host, root.port)])
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleStrataMetrics(text)
+    }
+  }
+
+  function handleStrataMetrics(text) {
+    var m = Backends.strataMetrics(text)
+    if (!m) return
+    root.slotsSeenAtMs = Date.now()
+    var busy = m.state === "reading" || m.state === "generating"
+    root.slotsBusy = busy
+    root.slotsProcessing = busy ? Math.max(1, m.queued + 1) : m.queued
+    if (m.model !== "") root.runningModel = m.model
+    if (m.state === "reading") {
+      root.ppActive = true
+      root.ppPercent = m.prompt_total > 0
+        ? Math.min(100, m.prompt_read / m.prompt_total * 100) : -1
+      if (m.prefill_tok_s > 0) {
+        root.ppTokensPerSec = m.prefill_tok_s
+        root.lastRateAtMs = Date.now()
+      }
+      root.lastDecodeSample = null
+    } else {
+      root.ppActive = false
+      if (m.state === "generating" && m.tok_s > 0) {
+        root.tokensPerSec = m.tok_s
+        root.lastRateAtMs = Date.now()
+      }
     }
   }
 
@@ -6895,6 +7123,13 @@ Panel {
     }
   }
 
+  // Waits for an adopted upstream Strata server to drain before the ordinary
+  // finishStop runs.
+  Process {
+    id: strataExternalStop
+    onExited: root.finishStop()
+  }
+
   Process {
     id: serverProc
     stdout: SplitParser { onRead: function(line) { root.handleServerLine(line) } }
@@ -6965,7 +7200,8 @@ Panel {
     readonly property bool decision: inst.role === "decision"
     // An extra instance runs on the engine chosen for it, llama.cpp by default.
     readonly property string backendId: inst.decision ? "systemone" : root.engineOf(inst.idx)
-    readonly property bool strata: inst.backendId === "rustingstrata" || inst.backendId === "polystrata"
+    readonly property bool strata: inst.backendId === "rustingstrata" || inst.backendId === "polystrata" ||
+                                   inst.backendId === "strata"
     // Where this runner publishes its state. A name rather than an index for
     // the companion: it is not one of the chat instances.
     readonly property string stateKey: inst.decision ? "decision" : String(inst.idx)
@@ -6997,6 +7233,7 @@ Panel {
       ? root.activeSystemoneBinary
       : inst.backendId === "rustingstrata" ? root.strataBinary
       : inst.backendId === "polystrata" ? root.polyBinary
+      : inst.backendId === "strata" ? root.strataCliBinary
       : (inst.resolvedBuild && inst.resolvedBuild.real ? inst.resolvedBuild.real : root.launchLlamaBinary)
     // The model's own resolved profile, which is what makes a runner tuned
     // rather than launched on defaults. Keyed by its own backend, so the
@@ -7167,6 +7404,14 @@ Panel {
           (userEnv !== "" ? userEnv + " " : "") +
           // Plain exec, as for the first server: Python loses its venv under `exec -a`.
           "exec " + Backends.polyStrataLaunchArgs(inst.binary, root.host, inst.port, polyPath).map(root.shellQuote).join(" ")
+      } else if (inst.backendId === "strata") {
+        // The run config already carries the engine, the packs, the tokenizer
+        // and the tuning `strata launch` wrote; the plugin only names the
+        // endpoint. Plain exec, as for the first server: the launcher re-execs
+        // and would lose its venv under `exec -a`.
+        var upArgs = Backends.strataLaunchArgs(inst.binary, inst.model, root.host, inst.port)
+        script = (userEnv !== "" ? userEnv + " " : "") +
+          "exec " + upArgs.map(root.shellQuote).join(" ")
       }
       inst.ownBaseline.running = false
       inst.ownBaseline.running = true
@@ -9908,7 +10153,7 @@ Panel {
               }
 
               Repeater {
-                model: root.tuneModel === "" ? [] : root.instanceTuningRows
+                model: root.tuneModel === "" ? [] : root.tunedInstanceRows
                 delegate: ValueRow {
                   id: tuneRow
                   required property var modelData

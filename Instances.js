@@ -55,12 +55,13 @@ function supportsMultiple(backendId, routerMode) {
 // The engines that serve one model from one process of their own. Beside one
 // of them the extra instances are llama.cpp servers: a small model for side
 // work (a sub-agent on the CPU) next to the big one the Strata engine carries.
-var STRATA = ["rustingstrata", "polystrata"]
+var STRATA = ["rustingstrata", "polystrata", "strata"]
 
 // The engines an extra instance can run on. ollama is not one: it is a single
 // daemon over one model store, and a second one on another port would serve
-// that same store.
-var EXTRA_ENGINES = ["llamacpp", "rustingstrata", "polystrata"]
+// that same store. Upstream Strata serves one run config per process, like
+// the two forks below it.
+var EXTRA_ENGINES = ["llamacpp", "rustingstrata", "polystrata", "strata"]
 
 /**
  * The backend an index runs on: the selected one for the first server; for an
@@ -395,7 +396,7 @@ function leadingPrompt(list) {
 // shortcut: only the listening process is measured, so PolyStrata's engine
 // (a child of its Python front) is not counted; sum the cgroup if that matters.
 var STATS_SCRIPT =
-  'host=$1; shift; gpu=; has=0\n' +
+  'host=$1; shift; gpu=; has=0; tree=$(ps -eo pid=,ppid= 2>/dev/null)\n' +
   'command -v nvidia-smi >/dev/null 2>&1 && has=1 && ' +
   'gpu=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null)\n' +
   'while [ $# -ge 2 ]; do\n' +
@@ -403,14 +404,24 @@ var STATS_SCRIPT =
   '  pid=$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -o "pid=[0-9]*" | head -n1 | cut -d= -f2)\n' +
   '  [ -n "$pid" ] || continue\n' +
   '  exe=$(basename "$(readlink /proc/$pid/exe 2>/dev/null)")\n' +
-  '  rss=$(awk \'/^VmRSS:/{print $2}\' /proc/$pid/status 2>/dev/null)\n' +
-  '  swap=$(awk \'/^VmSwap:/{print $2}\' /proc/$pid/status 2>/dev/null)\n' +
+  // The listener may be a Python front; include its engine/vision children.
+  '  pids=$(printf "%s\\n" "$tree" | awk -v root="$pid" \'{c[NR]=$1;p[NR]=$2} END{found[root]=1; do{more=0;for(i=1;i<=NR;i++)if(found[p[i]]&&!found[c[i]]){found[c[i]]=1;more=1}}while(more);for(id in found)printf "%s ",id}\')\n' +
+  '  rss=0; swap=0; cpu=0\n' +
+  '  for child in $pids; do\n' +
+  '    status=/proc/$child/status; [ -r "$status" ] || continue\n' +
+  '    r=$(awk \'/^VmRSS:/{print $2}\' "$status" 2>/dev/null); rss=$((rss + ${r:-0}))\n' +
+  '    s=$(awk \'/^VmSwap:/{print $2}\' "$status" 2>/dev/null); swap=$((swap + ${s:-0}))\n' +
   // utime + stime in clock ticks; the name in parentheses may hold spaces.
-  '  cpu=$(awk \'{sub(/.*\\) /,""); print $12+$13}\' /proc/$pid/stat 2>/dev/null)\n' +
-  '  vram=-1; [ $has = 1 ] && vram=$(printf "%s\\n" "$gpu" | awk -F", *" -v p=$pid \'$1==p{s+=$2} END{print s+0}\')\n' +
-  '  ctx=$(curl -s --max-filesize 4194304 -m 1 "http://$host:$port/props" 2>/dev/null | grep -o \'"n_ctx":[0-9]*\' | head -n1 | cut -d: -f2)\n' +
-  '  size=$(stat -Lc %s -- "$model" 2>/dev/null)\n' +
-  '  printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$port" "$pid" "${exe:-?}" "${rss:-0}" "$vram" "${ctx:-0}" "${size:-0}" "${swap:-0}" "${cpu:-0}"\n' +
+  '    t=$(awk \'{sub(/.*\\) /,""); print $12+$13}\' /proc/$child/stat 2>/dev/null); cpu=$((cpu + ${t:-0}))\n' +
+  '  done\n' +
+  '  vram=-1; [ $has = 1 ] && vram=$(printf "%s\\n" "$gpu" | awk -F", *" -v pids=" $pids " \'index(pids," "$1" "){s+=$2} END{print s+0}\')\n' +
+  '  ctx=$(curl -s --max-filesize 4194304 -m 1 "http://$host:$port/props" 2>/dev/null | grep -o \'"n_ctx"[[:space:]]*:[[:space:]]*[0-9]*\' | head -n1 | sed \'s/.*:[[:space:]]*//\')\n' +
+  '  [ -n "$ctx" ] || ctx=$(curl -s --max-filesize 4194304 -m 1 "http://$host:$port/health" 2>/dev/null | grep -o \'"max_context"[[:space:]]*:[[:space:]]*[0-9]*\' | head -n1 | sed \'s/.*:[[:space:]]*//\')\n' +
+  // Strata's model is a run-config JSON; resolve its actual weight file for the
+  // same placement comparison used by GGUF-based backends.
+  '  weights=$model; case "$model" in *.json) weights=$(python3 -c \'import json,os,sys; d=json.load(open(sys.argv[1])); a=d.get("args",[]); p=d.get("model_path"); p=p if p and os.path.isfile(p) else ""; p=p or next((a[i+1] for i,x in enumerate(a[:-1]) if x in ("--native","--model") and os.path.isfile(a[i+1])), ""); print(p)\' "$model" 2>/dev/null) ;; esac\n' +
+  '  size=$(stat -Lc %s -- "$weights" 2>/dev/null)\n' +
+  '  printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$port" "$pid" "${exe:-?}" "$rss" "$vram" "${ctx:-0}" "${size:-0}" "$swap" "$cpu"\n' +
   'done\n'
 
 /** STATS_SCRIPT's output as a map: port -> what that server measures. */
@@ -439,6 +450,9 @@ function engineName(exe, fallback) {
   var e = String(exe || "").toLowerCase()
   if (e.indexOf("rustingstrata") !== -1) return "RustingStrata"
   if (e.indexOf("strata-poly") !== -1 || e.indexOf("polystrata") !== -1) return "PolyStrata"
+  // Upstream Strata's own launcher; after the two forks, whose paths also
+  // carry "strata".
+  if (e.indexOf("strata") !== -1) return "Strata"
   if (e.indexOf("ollama") !== -1) return "Ollama"
   if (e.indexOf("llama") !== -1) return "llama.cpp"
   return String(fallback || "")

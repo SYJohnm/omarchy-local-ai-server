@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.syjohnm.local-ai-server",
   "name": "Local AI Server",
-  "version": "3.11.0",
+  "version": "3.12.0",
   "author": "SYJohnm",
   "license": "MIT",
-  "description": "Run a local llama.cpp, ollama, RustingStrata or PolyStrata server from the bar: any llama.cpp build or fork (picked per model), live prompt/generation speed, per-model tuning, and the prompt cache kept across restarts. Direct llama-server, or native router mode serving every model from one process. Several instances at once, plus a System One decision model alongside them on its own build.",
+  "description": "Run a local llama.cpp, ollama, RustingStrata, PolyStrata or Strata server from the bar: any llama.cpp build or fork (picked per model), live prompt/generation speed, per-model tuning, and the prompt cache kept across restarts. Direct llama-server, or native router mode serving every model from one process. Several instances at once, plus a System One decision model alongside them on its own build.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "Local AI Server",
-    "description": "Run a local llama.cpp, ollama, RustingStrata or PolyStrata server from the bar: any llama.cpp build or fork (picked per model), live prompt/generation speed, per-model tuning, and the prompt cache kept across restarts. Direct llama-server, or native router mode serving every model from one process. Several instances at once, plus a System One decision model alongside them on its own build.",
+    "description": "Run a local llama.cpp, ollama, RustingStrata, PolyStrata or Strata server from the bar: any llama.cpp build or fork (picked per model), live prompt/generation speed, per-model tuning, and the prompt cache kept across restarts. Direct llama-server, or native router mode serving every model from one process. Several instances at once, plus a System One decision model alongside them on its own build.",
     "category": "Dev",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -28,6 +28,7 @@
       "systemoneModelsDir": "",
       "strataBinary": "",
       "polyBinary": "",
+      "strataCliBinary": "",
       "memoryLimitGb": "",
       "instanceCount": 1
     },
@@ -58,6 +59,11 @@
             "value": "polystrata",
             "label": "PolyStrata",
             "description": "PolyStrata's front plus the strata-poly engine; needs a tokenizer pack per model, which the plugin builds on first start"
+          },
+          {
+            "value": "strata",
+            "label": "Strata",
+            "description": "Upstream Strata (Niko1221): serves one of its installed run configs with `strata serve`, adopts a `strata launch` server already on the port, and reads live state from its /metrics"
           }
         ]
       },
@@ -115,6 +121,13 @@
         "type": "path",
         "label": "PolyStrata front (strata.py)",
         "description": "Path to terminal/strata.py in the PolyStrata checkout. Its venv, engine, tokenizer tool and model packs are found beside it. Leave blank to auto-detect.",
+        "defaultValue": ""
+      },
+      {
+        "key": "strataCliBinary",
+        "type": "path",
+        "label": "Strata CLI (strata)",
+        "description": "Upstream Strata's `strata` launcher. Leave blank to auto-detect (~/.local/bin, /usr/local/bin, PATH).",
         "defaultValue": ""
       },
       {

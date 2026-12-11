@@ -285,9 +285,11 @@ test("the indices a lowered count dropped are named for a sweep", () => {
     "io-github-syjohnm-local-ai-server-llamacpp-2",
     "io-github-syjohnm-local-ai-server-rustingstrata-2",
     "io-github-syjohnm-local-ai-server-polystrata-2",
+    "io-github-syjohnm-local-ai-server-strata-2",
     "io-github-syjohnm-local-ai-server-llamacpp-3",
     "io-github-syjohnm-local-ai-server-rustingstrata-3",
-    "io-github-syjohnm-local-ai-server-polystrata-3"
+    "io-github-syjohnm-local-ai-server-polystrata-3",
+    "io-github-syjohnm-local-ai-server-strata-3"
   ])
 })
 
@@ -318,6 +320,12 @@ test("without a namer there is nothing to sweep rather than an exception", () =>
 
 test("beside RustingStrata the extra instances are llama.cpp servers", () => {
   assert.strictEqual(Instances.supportsMultiple("rustingstrata", false), true)
+  // Upstream Strata serves one run config per process too, so it belongs
+  // beside them; without it the panel hides the add/remove instance buttons.
+  assert.strictEqual(Instances.supportsMultiple("strata", false), true)
+  // It is also an engine an extra instance can be given.
+  assert.ok(Instances.EXTRA_ENGINES.indexOf("strata") !== -1)
+  assert.strictEqual(Instances.backendOf("llamacpp", 1, { "1": "strata" }), "strata")
   assert.strictEqual(Instances.supportsMultiple("ollama", false), false)
   const seen = []
   const out = Instances.plan({
@@ -343,6 +351,7 @@ test("a server's sheet is filled from what its process measures", () => {
   assert.strictEqual(Instances.engineName(stats["8080"].exe, "llama.cpp"), "RustingStrata")
   assert.strictEqual(Instances.engineName("llama-server", ""), "llama.cpp")
   assert.strictEqual(Instances.engineName("python3.13", "PolyStrata"), "PolyStrata")
+  assert.strictEqual(Instances.engineName("/home/u/.local/bin/strata", "Strata"), "Strata")
 
   const inst = { port: 8080, running: true, adopted: true, ownsUnit: true, tokensPerSec: 0 }
   assert.deepStrictEqual(Instances.facts(inst, stats["8080"], 12.34, "127.0.0.1"), [

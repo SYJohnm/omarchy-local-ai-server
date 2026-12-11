@@ -225,6 +225,79 @@ test("PolyStrata: the tokenizer pack is named by the alias", () => {
   ])
 })
 
+test("upstream Strata is a backend of its own, told apart by its health service field", () => {
+  const spec = Backends.get("strata")
+  assert.equal(spec.label, "Strata")
+  // llama.cpp's health also says "status":"ok"; `service` is what tells the
+  // two apart before the panel claims a port.
+  assert.equal(spec.healthKey, "service")
+  assert.equal(spec.metricsMode, "strata")
+  assert.ok(Backends.isOwnServerReply("strata",
+    '{"status":"ok","service":"strata","model":"qwen4","loaded":true}\n200'))
+  assert.ok(!Backends.isOwnServerReply("strata", '{"status":"ok"}\n200'))
+  // The same server must not be adopted as RustingStrata or llama.cpp, which
+  // would then be unable to stop it.
+  assert.ok(!Backends.isOwnServerReply("llamacpp",
+    '{"status":"ok","service":"strata"}\n200'))
+  assert.ok(!Backends.isOwnServerReply("rustingstrata",
+    '{"status":"ok","service":"strata"}\n200'))
+  assert.deepEqual(Backends.strataBinaryCandidates("/home/u"), [
+    "/home/u/.local/bin/strata", "/usr/local/bin/strata", "/usr/bin/strata"
+  ])
+})
+
+test("Strata: the CLI serves one run config on the panel's endpoint", () => {
+  assert.deepEqual(
+    Backends.strataLaunchArgs("/home/u/.local/bin/strata", "/state/strata.json", "127.0.0.1", 8080),
+    ["/home/u/.local/bin/strata", "serve",
+     "--profile", "/state/strata.json",
+     "--host", "127.0.0.1",
+     "--port", "8080"])
+})
+
+test("Strata: installed run configs are the picker's models", () => {
+  const options = Backends.strataModelOptions(JSON.stringify({ models: [
+    { id: "qwen4", name: "qwen4", source_config: "/install/strata-qwen4.json", context_tokens: 131072 },
+    { id: "broken", name: "broken", source_config: "/install/strata-broken.json", component_status: "missing" },
+    { name: "no-config" }
+  ] }))
+  assert.deepEqual(options, [
+    { value: "/install/strata-qwen4.json", label: "qwen4", description: "131072 ctx" },
+    { value: "/install/strata-broken.json", label: "broken", description: "missing" }
+  ])
+  // Not JSON, or a reply without models: an empty list, never a throw.
+  assert.deepEqual(Backends.strataModelOptions("<html>"), [])
+  assert.deepEqual(Backends.strataModelOptions('{"models":[]}'), [])
+})
+
+test("Strata: /metrics says what it is doing and how fast", () => {
+  const reading = Backends.strataMetrics(JSON.stringify({
+    engine: { model: "qwen4", context: 131072 },
+    live: { state: "reading", prompt_read: 1024, prompt_total: 4096, prefill_tok_s_mean: 42.8 }
+  }))
+  assert.equal(reading.state, "reading")
+  assert.equal(reading.prefill_tok_s, 42.8)
+  assert.equal(reading.prompt_read, 1024)
+  assert.equal(reading.model, "qwen4")
+
+  const generating = Backends.strataMetrics(JSON.stringify({
+    live: { state: "generating", tok_s: 12.5, queued: 2 }
+  }))
+  assert.equal(generating.tok_s, 12.5)
+  assert.equal(generating.queued, 2)
+
+  assert.equal(Backends.strataMetrics('{"engine":{}}'), null)
+  assert.equal(Backends.strataMetrics("not json"), null)
+})
+
+test("Strata: an adopted server is stopped through its CLI, then its listener", () => {
+  const cmd = Backends.strataStopCommand("/home/u/.local/bin/strata", 8080)
+  assert.ok(cmd.indexOf("'/home/u/.local/bin/strata' launch --stop") === 0)
+  assert.ok(cmd.includes("fuser -k -TERM 8080/tcp"))
+  // A bad port falls back to the backend's own rather than "NaN/tcp".
+  assert.ok(Backends.strataStopCommand("strata", "x").includes("8080/tcp"))
+})
+
 test("a memory cap reaches the transient unit", () => {
   assert.deepEqual(Backends.memoryProperties(12), ["MemoryHigh=10.8G", "MemoryMax=12G"])
   // Blank, zero and nonsense leave the unit uncapped, which is what it was
