@@ -97,6 +97,18 @@ test("OpenCode and crush: a provider is added and the rest of the file is kept",
   assert.ok(Harness.write("opencode", "{ // mine\n}", small).error)
 })
 
+test("image input is declared where the server was launched with a projector", () => {
+  const vis = Object.assign({}, small, { vision: true })
+  const oc = JSON.parse(Harness.write("opencode", "", vis).text).providers.llamacpp
+  assert.deepEqual(oc.models["lfm3-sub"].capabilities.input, ["text", "image"])
+  assert.match(Harness.write("omp", "", vis).text, /input: \[text, image\]/)
+  assert.deepEqual(JSON.parse(Harness.write("pi", "{}", vis).text).providers.llamacpp.models[0].input,
+    ["text", "image"])
+  // without a projector, every one stays text-only
+  assert.deepEqual(JSON.parse(Harness.write("opencode", "", small).text).providers.llamacpp.models["lfm3-sub"].capabilities.input, ["text"])
+  assert.match(Harness.write("omp", "", small).text, /input: \[text\]/)
+})
+
 test("a harness with no file is created only where that is safe", () => {
   assert.equal(Harness.write("hermes", "", small).error, "not found")
   assert.equal(Harness.write("dsh", "", small).error, "not found")
@@ -164,20 +176,25 @@ function sumOf(file) {
 test("a server reply cannot pass part of itself off as the harness's file", () => {
   const mark = "0123456789abcdef0123456789abcdef", sep = "\n" + mark + "\n"
   const ok = '{"data":[{"id":"m"}]}'
-  // the reply, what the server says of itself, the two files, and the word that every read worked
-  const whole = (reply, props, file) => mark + "\n" + reply + sep + props + sep + file + sep + sep + "ok\n1 4\n-"
-  assert.deepStrictEqual(Harness.splitRead(whole(ok, "", "file\n")),
-    { model: "m", thinks: false, efforts: [], ctx: 0, file: "file\n", follow: "", fileSum: "1 4", followSum: "-" })
+  // the reply, what the server says of itself, the server's command line, the two files, and the word that every read worked
+  const whole = (reply, props, cmdline, file) => mark + "\n" + reply + sep + props + sep + cmdline + sep + file + sep + sep + "ok\n1 4\n-"
+  assert.deepStrictEqual(Harness.splitRead(whole(ok, "", "", "file\n")),
+    { model: "m", thinks: false, efforts: [], ctx: 0, vision: false, file: "file\n", follow: "", fileSum: "1 4", followSum: "-" })
   // the old separator stays inside the reply, which is then not JSON
-  assert.strictEqual(Harness.splitRead(whole(ok + "\n\x1e\n{}", "", "file")), null)
+  assert.strictEqual(Harness.splitRead(whole(ok + "\n\x1e\n{}", "", "", "file")), null)
   // a reply that did guess the mark makes one part too many, in either answer
-  assert.strictEqual(Harness.splitRead(whole(ok + sep + "evil", "", "file")), null)
-  assert.strictEqual(Harness.splitRead(whole(ok, "{}" + sep + "evil", "file")), null)
+  assert.strictEqual(Harness.splitRead(whole(ok + sep + "evil", "", "", "file")), null)
+  assert.strictEqual(Harness.splitRead(whole(ok, "{}" + sep + "evil", "", "file")), null)
   assert.strictEqual(Harness.splitRead(ok), null)
-  assert.strictEqual(Harness.splitRead(whole("{}", "", "file")), null)             // no model listed
+  assert.strictEqual(Harness.splitRead(whole("{}", "", "", "file")), null)             // no model listed
   // a read that failed
-  assert.strictEqual(Harness.splitRead(whole(ok, "", "").replace(/ok\n1 4\n-$/, "failed\n1 4\n-")), null)
-  assert.strictEqual(Harness.splitRead(whole(ok, "", "").replace(/\n1 4\n-$/, "")), null)   // no checksums: nothing to write against
+  assert.strictEqual(Harness.splitRead(whole(ok, "", "", "").replace(/ok\n1 4\n-$/, "failed\n1 4\n-")), null)
+  assert.strictEqual(Harness.splitRead(whole(ok, "", "", "").replace(/\n1 4\n-$/, "")), null)   // no checksums: nothing to write against
+  // the command line says whether the server takes images: a projector that
+  // was loaded, not one turned off with "none", and not one absent
+  assert.strictEqual(Harness.splitRead(whole(ok, "", "serve\n--model\nm\n--mmproj\n/x/mmproj.gguf\n", "file")).vision, true)
+  assert.strictEqual(Harness.splitRead(whole(ok, "", "serve\n--model\nm\n--mmproj\nnone\n", "file")).vision, false)
+  assert.strictEqual(Harness.splitRead(whole(ok, "", "serve\n--model\nm\n", "file")).vision, false)
 })
 
 test("a file that is there and cannot be read stops the write; one that is absent does not", async () => {
@@ -191,10 +208,10 @@ test("a file that is there and cannot be read stops the write; one that is absen
     execFile("sh", ["-c", Harness.READ_SCRIPT, "_", "127.0.0.1", String(srv.address().port), file, ""],
       (err, out) => done(Harness.splitRead(out))))
   try {
-    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, file: "", follow: "",
+    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, vision: false, file: "", follow: "",
       fileSum: "-", followSum: "-" })                                              // absent: an empty file to fill
     fs.writeFileSync(file, "mine\n")
-    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, file: "mine\n", follow: "",
+    assert.deepStrictEqual(await read(), { model: "m", thinks: false, efforts: [], ctx: 0, vision: false, file: "mine\n", follow: "",
       fileSum: sumOf(file), followSum: "-" })
     fs.chmodSync(file, 0o000)
     assert.strictEqual(await read(), null)                                         // there, unreadable: nothing written
@@ -347,7 +364,8 @@ test("a write of two files that fails on the second puts the first back", () => 
 
 test("omp is given the thinking switch only for a model the server says reasons", () => {
   const mark = "0123456789abcdef0123456789abcdef", sep = "\n" + mark + "\n"
-  const read = (models, props) => Harness.splitRead(mark + "\n" + models + sep + props + sep + sep + sep + "ok\n-\n-")
+  // models, props, the command line slot (empty), the two file slots, the word
+  const read = (models, props) => Harness.splitRead(mark + "\n" + models + sep + props + sep + sep + sep + sep + "ok\n-\n-")
   const plain = '{"data":[{"id":"m"}]}'
   // RustingStrata lists effort levels with the model; llama.cpp shows its template
   assert.strictEqual(read('{"data":[{"id":"m","meta":{"reasoning_effort":["off","low"]}}]}', "").thinks, true)

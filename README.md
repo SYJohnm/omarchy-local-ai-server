@@ -378,6 +378,11 @@ provider the harness can switch to (`/model` or its equivalent):
 | Hermes | `~/.hermes/config.yaml` | an entry of `providers:` with the address |
 | dsh | `~/.dsh/profiles/tui/cordis.patch.yml` | `baseURL` and `model` of the `llamacpp` entry |
 
+A server launched with a vision projector (`--mmproj` on its command line) is
+written as image-capable: OpenCode's `capabilities.input`, omp's and pi's
+`input` include `image`. Without one they stay text-only, which is what OpenCode
+needs to know before it will send an attachment at all.
+
 **The provider is called after the engine that answers**: `rustingstrata`,
 `llamacpp`, `ollama`. A harness shows that name beside the model, so it is what
 says which engine runs it. A second server of the same engine takes

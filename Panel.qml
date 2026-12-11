@@ -2431,6 +2431,9 @@ Panel {
           model: model,
           thinks: read.thinks,
           efforts: read.efforts,
+          // Whether the running server takes images: its command line's
+          // projector. splitRead works it out from the same read.
+          vision: !!read.vision,
           ctx: (stat && stat.ctx) || read.ctx,
           label: Backends.get(root.engineOf(job.index)).label,
           engine: root.engineOf(job.index)

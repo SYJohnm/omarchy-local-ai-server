@@ -86,7 +86,9 @@ function writeOpencode(text, s) {
   var models = {}
   models[s.model] = {
     name: s.model, type: "chat",
-    capabilities: { tools: true, input: ["text"], output: ["text"] },
+    // Without image in the input list OpenCode strips attachments before the
+    // request, whatever the server can do -- so it follows the projector.
+    capabilities: { tools: true, input: s.vision ? ["text", "image"] : ["text"], output: ["text"] },
     limit: { context: contextOf(s), input: Math.max(1024, contextOf(s) - outputOf(s)), output: outputOf(s) }
   }
   return writeJsonProvider(text, s, "opencode.json", {
@@ -170,7 +172,7 @@ function writeOmp(text, s) {
     "      - id: " + name,
     "        name: " + name,
     "        reasoning: " + (s.thinks ? "true" : "false"),
-    "        input: [text]",
+    "        input: " + (s.vision ? "[text, image]" : "[text]"),
     "        contextWindow: " + contextOf(s),
     "        maxTokens: " + outputOf(s),
     "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}")
@@ -202,6 +204,9 @@ function writePi(text, s) {
   var m = (p.models && p.models[0]) || { reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }
   m.id = s.model
   m.name = s.model
+  // Image input is the server's property, not the entry's: it follows the
+  // projector the server was launched with, a carried-over entry included.
+  m.input = s.vision ? ["text", "image"] : ["text"]
   if (ctx > 0) m.contextWindow = ctx
   if (!m.contextWindow) m.contextWindow = 8192
   m.maxTokens = Math.min(Number(m.maxTokens) || 8192, m.contextWindow)
@@ -320,7 +325,9 @@ function writeDsh(text, s) {
  *
  * @param {string} id      one of LIST's ids
  * @param {string} text    the file as it is now ("" when it does not exist)
- * @param {object} server  { baseUrl, port, model, ctx, label, engine }
+ * @param {object} server  { baseUrl, port, model, ctx, label, engine, vision }
+ *          `vision`: the server was launched with a vision projector, so it
+ *          takes image input.
  * @returns {{text: string, note: string, was?: string, key?: string}|{error: string}}
  *          `was` is the name the provider had when it has just been renamed.
  */
@@ -358,6 +365,11 @@ var READ_SCRIPT =
   // What the server says of itself, for whether its model thinks. Not every
   // engine has it, so its absence fails nothing.
   'printf "\\n%s\\n" "$d"; curl -s --max-filesize 4194304 -m 3 "http://$1:$2/props" || true; ' +
+  // The command line of whatever listens on the port: a server launched with
+  // a vision projector takes image input. Best effort -- no listener found,
+  // or no process info for it, reads as text-only.
+  'printf "\\n%s\\n" "$d"; pid=$(ss -tlnp 2>/dev/null | grep -m1 ":$2 " | grep -om1 "pid=[0-9]*" | cut -d= -f2); ' +
+  'if [ -n "$pid" ]; then tr "\\0" "\\n" < /proc/$pid/cmdline; fi; ' +
   // A file that is not there reads as empty; one that is there and will not
   // read is a failure, or its providers would be written over as if it had none.
   // Each file is read through a private copy, so the checksum printed at the
@@ -456,9 +468,9 @@ function splitRead(text) {
   var mark = nl === 32 ? s.slice(0, 32) : ""
   if (!/^[0-9a-f]{32}$/.test(mark)) return null
   var parts = s.slice(33).split("\n" + mark + "\n")
-  var status = parts.length === 5 ? parts[4].split("\n") : []
+  var status = parts.length === 6 ? parts[5].split("\n") : []
   if (status.length !== 3 || status[0] !== "ok" || !status[1] || !status[2]) return null
-  var model = "", thinks = false, efforts = [], ctx = 0
+  var model = "", thinks = false, efforts = [], ctx = 0, vision = false
   try {
     var first = JSON.parse(parts[0]).data[0]
     model = first.id
@@ -468,8 +480,18 @@ function splitRead(text) {
   } catch (e) {}
   if (typeof model !== "string" || model === "") return null
   try { thinks = thinks || String(JSON.parse(parts[1]).chat_template || "").indexOf("enable_thinking") !== -1 } catch (e2) {}
-  return { model: model, thinks: thinks, efforts: efforts, ctx: ctx, file: parts[2], follow: parts[3],
-           fileSum: status[1], followSum: status[2] }
+  // The command line part: a projector that was loaded, not one turned off
+  // with "none", is what lets the server take images.
+  // shortcut: argv only -- an adopted server that loads a projector without
+  // --mmproj still reads as text-only.
+  var argv = parts[2].split("\n")
+  var at = argv.indexOf("--mmproj")
+  if (at !== -1) {
+    var proj = String(argv[at + 1] || "").trim().toLowerCase()
+    vision = proj !== "" && proj !== "none"
+  }
+  return { model: model, thinks: thinks, efforts: efforts, ctx: ctx, vision: vision,
+           file: parts[3], follow: parts[4], fileSum: status[1], followSum: status[2] }
 }
 
 if (typeof module !== "undefined") {
