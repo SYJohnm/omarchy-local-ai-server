@@ -9579,17 +9579,28 @@ Panel {
                         : "Router mode (models.ini)")
                     : (instRow.modelPath !== "" ? Model.shortName(instRow.modelPath) : "No model selected")
 
-                  // The engine this instance runs on, while it is stopped.
+                  // The engine this instance runs on, while it is stopped. The
+                  // primary's engine is the panel-wide backend, so switching it
+                  // here resets the Model page exactly as the Settings picker
+                  // does -- the same list of installed backends, same reset.
                   SearchableDropdown {
                     Layout.fillWidth: true
-                    visible: !instRow.isPrimary && !instRow.up && root.extraEngineChoices.length > 1
+                    visible: !instRow.up
+                      && (instRow.isPrimary ? root.installedBackends.length
+                        : root.extraEngineChoices.length) > 1
                     showLabel: false
                     enabled: !instRow.pending
                     opacity: enabled ? 1.0 : 0.5
-                    options: root.extraEngineChoices.map(function(id) {
-                      return { value: id, label: "Engine · " + Backends.get(id).label } })
+                    options: instRow.isPrimary
+                      ? root.installedBackends.map(function(b) {
+                          return { value: b.id, label: "Engine · " + b.label } })
+                      : root.extraEngineChoices.map(function(id) {
+                          return { value: id, label: "Engine · " + Backends.get(id).label } })
                     value: instRow.backendId
-                    onChanged: function(v) { root.setInstanceEngine(instRow.index, v) }
+                    onChanged: function(v) {
+                      if (instRow.isPrimary) root.backend = v
+                      else root.setInstanceEngine(instRow.index, v)
+                    }
                   }
 
                   SearchableDropdown {

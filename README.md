@@ -345,7 +345,10 @@ as the first server would be, from its model's own profile, in a unit named
 after its engine. A Strata instance's model is one of its installed run
 configs, picked from the same list the Strata backend's picker shows. ollama is
 not offered: it is one daemon over one model store. Two large models still have to
-fit on the card together.
+fit on the card together. The first server's own engine is the panel-wide
+backend: while it is stopped its sheet offers the same switch, over the
+installed backends, and choosing one resets the Model page like any backend
+change does.
 
 A single instance in llama.cpp's **router mode**, where one process
 already answers for every model in `models.ini`. Extra instances also need a
