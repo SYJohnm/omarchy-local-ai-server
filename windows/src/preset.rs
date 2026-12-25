@@ -110,7 +110,13 @@ mod tests {
     fn a_projector_or_a_shard_is_not_a_model() {
         assert!(is_model_file(Path::new(r"D:\m\Qwen-Q4_K_M.gguf")));
         assert!(!is_model_file(Path::new(r"D:\m\mmproj-Qwen-f16.gguf")));
+        assert!(is_model_file(Path::new(
+            r"D:\m\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+        )));
         assert!(!is_model_file(Path::new(r"D:\m\Big-00002-of-00003.gguf")));
+        assert!(!is_model_file(Path::new(
+            r"D:\models\ISTA-DASLab\Qwen4-35B-A3B-GSQ-RCO-GGUF\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf"
+        )));
         assert!(!is_model_file(Path::new(r"D:\m\SHA256SUMS")));
     }
 
@@ -241,10 +247,24 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<Found>) {
     }
 }
 
-/// A projector is not a model, and neither is a shard past the first.
+/// A projector or an n-gram table (PLE) is not a model, and neither is a shard past the
+/// first: a split GGUF is launched by its `-00001-of-0000N.gguf` file, which pulls the
+/// rest in itself.
 fn is_model_file(p: &Path) -> bool {
     let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.contains("-of-0")
+    if !name.ends_with(".gguf")
+        || name.starts_with("mmproj")
+        || name.contains("-ngram-")
+        || name.contains("-ple-")
+    {
+        return false;
+    }
+    let shard = name.rsplit_once("-of-").and_then(|(before, after)| {
+        let total: u32 = after.split('.').next()?.parse().ok()?;
+        let first: u32 = before.rsplit('-').next()?.parse().ok()?;
+        (total > 1).then_some(first)
+    });
+    !matches!(shard, Some(n) if n != 1)
 }
 
 /// Write a preset for a GGUF that has none, keeping the settings of `like` where there
