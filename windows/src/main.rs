@@ -281,6 +281,14 @@ impl AppState {
             }
             Kind::Ollama | Kind::SystemOne => 0,
         };
+        // The running server is the authority on the model's name and on the effort
+        // levels its template honours (RustingStrata lists them in `/v1/models`).
+        let info = server::model_info(self.settings.port);
+        let alias = info
+            .as_ref()
+            .map(|(m, _)| m.clone())
+            .unwrap_or(alias);
+        let efforts = info.map(|(_, e)| e).unwrap_or_default();
         harness::Target {
             base_url: format!("http://127.0.0.1:{}/v1", self.settings.port),
             model: alias,
@@ -288,6 +296,7 @@ impl AppState {
             port: self.settings.port,
             label: format!("{} (local)", self.kind.label()),
             engine: self.kind.key().to_string(),
+            efforts,
         }
     }
 

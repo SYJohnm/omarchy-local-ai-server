@@ -478,6 +478,30 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_model_and_its_effort_levels_from_the_models_reply() {
+        let strata = r#"{"data":[{"created":1,"id":"Qwen4-35B-A3B","meta":{"n_ctx":131072,"reasoning_effort":["off","low","high","xhigh"]},"object":"model","owned_by":"strata"}],"object":"list"}"#;
+        assert_eq!(
+            model_info_from(strata),
+            Some((
+                "Qwen4-35B-A3B".into(),
+                ["off", "low", "high", "xhigh"].iter().map(|s| s.to_string()).collect()
+            ))
+        );
+        // engines that list no efforts, or no model yet, leave the list empty
+        assert_eq!(
+            model_info_from(r#"{"data":[{"id":"qwen","meta":{"reasoning_effort":[]}}]}"#),
+            Some(("qwen".into(), Vec::new()))
+        );
+        assert_eq!(
+            model_info_from(r#"{"data":[{"id":"qwen"}]}"#),
+            Some(("qwen".into(), Vec::new()))
+        );
+        for bad in ["", "not json", r#"{"data":[]}"#, r#"{"data":[{"id":1}]}"#] {
+            assert_eq!(model_info_from(bad), None);
+        }
+    }
+
+    #[test]
     fn reads_how_many_experts_the_card_took() {
         let plan = "[12:02:19] plan: weights+state+scratch 2784 MB (KV 1038 MB for 100000 tokens, prefill 518 MB), expert slots 3690 MB, resident experts 2826/10240";
         assert_eq!(parse_experts(plan), Some((2826, 10240)));
@@ -513,9 +537,32 @@ fn get(port: u16, path: &str) -> Option<String> {
     )
     .ok()?;
     let mut body = Vec::new();
-    // a few KB is plenty: what identifies the engine is in the first object
-    sock.take(4096).read_to_end(&mut body).ok()?;
+    // a few KB is plenty for one model, and the rest of the list can name many files
+    sock.take(65536).read_to_end(&mut body).ok()?;
     Some(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The model a running server lists first, and the `reasoning_effort` levels it
+/// honours (`meta.reasoning_effort`). Missing fields leave the list empty.
+pub fn model_info(port: u16) -> Option<(String, Vec<String>)> {
+    let raw = get(port, "/v1/models")?;
+    let body = raw.split_once("\r\n\r\n").map_or(raw.as_str(), |(_, b)| b);
+    model_info_from(body)
+}
+
+fn model_info_from(body: &str) -> Option<(String, Vec<String>)> {
+    let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let first = &v["data"][0];
+    let model = first["id"].as_str()?.to_string();
+    let efforts = first["meta"]["reasoning_effort"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((model, efforts))
 }
 
 /// Which engine is already listening, if the thing on the port is one at all. A port

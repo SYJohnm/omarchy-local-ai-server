@@ -19,7 +19,14 @@ pub struct Target {
     pub label: String,
     /// The engine's key: what the provider should be named in the file.
     pub engine: String,
+    /// Effort levels the running server lists with its model. pi turns them into
+    /// thinking levels sent as `reasoning_effort`.
+    pub efforts: Vec<String>,
 }
+
+/// pi's thinking levels, in the order its picker shows them. Levels from the server's
+/// own list keep their name; the rest are hidden.
+const PI_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Harness {
@@ -61,7 +68,7 @@ pub fn apply(h: &Harness, t: &Target) -> Result<String, String> {
     if h.id == "pi" {
         let s = p.with_file_name("settings.json");
         let was = std::fs::read_to_string(&s).unwrap_or_default();
-        if let Some(fixed) = pi_follow_rename(&out, &was, t) {
+        if let Some(fixed) = pi_follow_rename(&text, &out, &was, t) {
             if std::fs::write(&s, fixed).is_ok() {
                 note.push_str(", thinking level kept");
             }
@@ -70,34 +77,57 @@ pub fn apply(h: &Harness, t: &Target) -> Result<String, String> {
     Ok(note)
 }
 
-/// pi keys its per-model settings by `provider/model`, so renaming a provider orphans
+/// pi keys per-provider settings by `provider/model`, so renaming a provider orphans
 /// them: a thinking level someone turned off comes back on under the new name. The
-/// setting belongs to the model and not to the engine serving it, so it follows the
-/// provider that now holds this server. `None` when there is nothing to move.
-pub fn pi_follow_rename(models_json: &str, settings_json: &str, t: &Target) -> Option<String> {
-    let models: serde_json::Value = serde_json::from_str(models_json).ok()?;
-    let provider = models["providers"]
-        .as_object()?
-        .iter()
-        .find(|(_, v)| same_url(v["baseUrl"].as_str().unwrap_or(""), &t.base_url))
-        .map(|(k, _)| k.clone())?;
-
-    let mut settings: serde_json::Value = serde_json::from_str(settings_json).ok()?;
-    let levels = settings.get("modelThinkingLevels")?.as_object()?.clone();
-    let want = format!("{provider}/{}", t.model);
-    let mine: Vec<&String> = levels.keys().filter(|k| k.ends_with(&format!("/{}", t.model))).collect();
-    if mine.is_empty() || (mine.len() == 1 && *mine[0] == want) {
+/// setting belongs to the model and not to the engine serving it, so every level and
+/// the default provider follow the provider that now holds this server. `None` when
+/// nothing moved.
+pub fn pi_follow_rename(
+    before_json: &str,
+    after_json: &str,
+    settings_json: &str,
+    t: &Target,
+) -> Option<String> {
+    let before: serde_json::Value = serde_json::from_str(before_json).ok()?;
+    let after: serde_json::Value = serde_json::from_str(after_json).ok()?;
+    let old = provider_key(&before, &t.base_url)?;
+    let key = provider_key(&after, &t.base_url)?;
+    if old == key {
         return None;
     }
-    // The one already under the right name wins; otherwise whatever another engine left.
-    let level = levels.get(&want).or_else(|| levels.get(mine[0]))?.clone();
-    let kept: serde_json::Map<String, serde_json::Value> = levels
-        .into_iter()
-        .filter(|(k, _)| !k.ends_with(&format!("/{}", t.model)))
-        .chain([(want, level)])
-        .collect();
-    settings["modelThinkingLevels"] = serde_json::Value::Object(kept);
-    Some(serde_json::to_string_pretty(&settings).ok()? + "\n")
+    let mut settings: serde_json::Value = serde_json::from_str(settings_json).ok()?;
+    let mut changed = false;
+    if settings["defaultProvider"].as_str() == Some(old.as_str()) {
+        settings["defaultProvider"] = serde_json::json!(key);
+        changed = true;
+    }
+    if let Some(levels) = settings.get("modelThinkingLevels").and_then(|v| v.as_object()) {
+        let prefix = format!("{old}/");
+        let mut kept = serde_json::Map::new();
+        for (k, v) in levels {
+            let to = match k.strip_prefix(&prefix) {
+                Some(rest) => {
+                    changed = true;
+                    format!("{key}/{rest}")
+                }
+                None => k.clone(),
+            };
+            // A level already set under the new name wins over the one moving in.
+            if to == *k || !levels.contains_key(&to) {
+                kept.insert(to, v.clone());
+            }
+        }
+        settings["modelThinkingLevels"] = serde_json::Value::Object(kept);
+    }
+    changed.then(|| serde_json::to_string_pretty(&settings).ok().map(|s| s + "\n")).flatten()
+}
+
+fn provider_key(data: &serde_json::Value, base_url: &str) -> Option<String> {
+    data["providers"]
+        .as_object()?
+        .iter()
+        .find(|(_, v)| same_url(v["baseUrl"].as_str().unwrap_or(""), base_url))
+        .map(|(k, _)| k.clone())
 }
 
 pub fn write(id: &str, text: &str, t: &Target) -> Result<(String, String), String> {
@@ -180,6 +210,29 @@ fn write_pi(text: &str, t: &Target) -> Result<(String, String), String> {
     m["contextWindow"] = serde_json::json!(ctx);
     let max = m["maxTokens"].as_u64().unwrap_or(8192).min(ctx);
     m["maxTokens"] = serde_json::json!(max);
+    // A server that lists its effort levels (RustingStrata) gets them as pi's
+    // thinking levels, sent as reasoning_effort; pi cannot guess that from a local URL.
+    // Otherwise the model's reasoning settings are left as they are.
+    if !t.efforts.is_empty() {
+        m["reasoning"] = serde_json::json!(true);
+        let mut levels = serde_json::Map::new();
+        for l in PI_LEVELS {
+            levels.insert(
+                l.to_string(),
+                if t.efforts.iter().any(|e| e == l) {
+                    serde_json::json!(l)
+                } else {
+                    serde_json::Value::Null
+                },
+            );
+        }
+        m["thinkingLevelMap"] = serde_json::Value::Object(levels);
+        if !m["compat"].is_object() {
+            m["compat"] = serde_json::json!({});
+        }
+        m["compat"]["thinkingFormat"] = serde_json::json!("openai");
+        m["compat"]["supportsReasoningEffort"] = serde_json::json!(true);
+    }
     // One server, one model: a list left from a router would offer names it cannot serve.
     entry["models"] = serde_json::json!([m]);
 
@@ -284,29 +337,33 @@ mod tests {
             port: 8080,
             label: "RustingStrata (local)".into(),
             engine: "rustingstrata".into(),
+            efforts: Vec::new(),
         }
     }
 
     #[test]
     fn a_thinking_level_follows_the_model_when_the_provider_is_renamed() {
-        let models = r#"{"providers":{"rustingstrata":{"baseUrl":"http://127.0.0.1:8080/v1"}}}"#;
-        let settings = r#"{"steeringMode":"all","modelThinkingLevels":{
-            "llamacpp/Qwen3.6-35B-A3B-Uncensored":"off","openai/gpt-x":"high"}}"#;
+        let before = r#"{"providers":{"llamacpp":{"baseUrl":"http://127.0.0.1:8080/v1"}}}"#;
+        let after = r#"{"providers":{"rustingstrata":{"baseUrl":"http://127.0.0.1:8080/v1"}}}"#;
+        let settings = r#"{"steeringMode":"all","defaultProvider":"llamacpp","modelThinkingLevels":{
+            "llamacpp/Qwen3.6-35B-A3B-Uncensored":"off","rustingstrata/n":"high","openai/gpt-x":"high"}}"#;
 
-        let out = pi_follow_rename(models, settings, &target()).unwrap();
+        let out = pi_follow_rename(before, after, settings, &target()).unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         let levels = &v["modelThinkingLevels"];
         assert_eq!(levels["rustingstrata/Qwen3.6-35B-A3B-Uncensored"], "off");
-        // the orphan is gone, another model's setting is untouched, the rest of the file too
+        // the orphan is gone, a new-name level wins, another model's is untouched
         assert!(levels.get("llamacpp/Qwen3.6-35B-A3B-Uncensored").is_none());
+        assert_eq!(levels["rustingstrata/n"], "high");
         assert_eq!(levels["openai/gpt-x"], "high");
+        assert_eq!(v["defaultProvider"], "rustingstrata");
         assert_eq!(v["steeringMode"], "all");
 
-        // nothing to do once it is right, and nothing to do with no setting at all
-        assert!(pi_follow_rename(models, &out, &target()).is_none());
-        assert!(pi_follow_rename(models, r#"{"modelThinkingLevels":{}}"#, &target()).is_none());
-        assert!(pi_follow_rename(models, "{}", &target()).is_none());
-        assert!(pi_follow_rename(models, "", &target()).is_none());
+        // nothing to do when the provider still has its name, and no setting at all
+        assert!(pi_follow_rename(after, after, &out, &target()).is_none());
+        assert!(pi_follow_rename(before, after, r#"{"modelThinkingLevels":{}}"#, &target()).is_none());
+        assert!(pi_follow_rename(before, after, "{}", &target()).is_none());
+        assert!(pi_follow_rename(before, after, "", &target()).is_none());
     }
 
     #[test]
@@ -336,6 +393,53 @@ mod tests {
         assert_eq!(m["reasoning"], true);
         // and nobody else is touched
         assert_eq!(v["providers"]["openai"]["baseUrl"], "https://api.openai.com/v1");
+    }
+
+    /// RustingStrata lists its effort levels with the model; pi sends the chosen one as
+    /// `reasoning_effort`, and cannot guess that format from a 127.0.0.1 URL. Levels the
+    /// server does not list are hidden. Without a list the entry is left as it carries.
+    #[test]
+    fn pi_takes_its_thinking_levels_from_the_servers_efforts() {
+        let mut t = target();
+        t.efforts = ["off", "low", "high", "xhigh"].iter().map(|s| s.to_string()).collect();
+        let (out, _) = write("pi", "", &t).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let m = &v["providers"]["rustingstrata"]["models"][0];
+        assert_eq!(m["reasoning"], true);
+        assert_eq!(
+            m["thinkingLevelMap"],
+            serde_json::json!({
+                "off": "off", "minimal": null, "low": "low", "medium": null,
+                "high": "high", "xhigh": "xhigh", "max": null
+            })
+        );
+        assert_eq!(m["compat"]["thinkingFormat"], "openai");
+        assert_eq!(m["compat"]["supportsReasoningEffort"], true);
+
+        // a compat block already chosen by hand keeps its other keys
+        let mine = r#"{ "providers": { "rustingstrata": {
+            "baseUrl": "http://127.0.0.1:8080/v1",
+            "models": [{ "id": "old", "compat": { "foo": 1 } }] } } }"#;
+        let (out, _) = write("pi", mine, &t).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let c = &v["providers"]["rustingstrata"]["models"][0]["compat"];
+        assert_eq!(c["foo"], 1);
+        assert_eq!(c["thinkingFormat"], "openai");
+
+        // no effort list: nothing is forced, and what the entry carried stays
+        let (out, _) = write("pi", "", &target()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let m = &v["providers"]["rustingstrata"]["models"][0];
+        assert_eq!(m["reasoning"], false);
+        assert!(m["compat"].is_null());
+        let kept = r#"{ "providers": { "rustingstrata": {
+            "baseUrl": "http://127.0.0.1:8080/v1",
+            "models": [{ "id": "old", "reasoning": true, "compat": { "thinkingFormat": "qwen" } }] } } }"#;
+        let (out, _) = write("pi", kept, &target()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let m = &v["providers"]["rustingstrata"]["models"][0];
+        assert_eq!(m["reasoning"], true);
+        assert_eq!(m["compat"]["thinkingFormat"], "qwen");
     }
 
     #[test]
