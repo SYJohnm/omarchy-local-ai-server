@@ -123,19 +123,23 @@ impl Settings {
         if v["llama_dirs"].is_array() {
             s.llama_dirs = paths(&v["llama_dirs"]);
         }
-        s.model_dirs = paths(&v["model_dirs"]);
-        s.forks = paths(&v["forks"]);
+        if v["model_dirs"].is_array() {
+            s.model_dirs = paths(&v["model_dirs"]);
+        }
+        if v["forks"].is_array() {
+            s.forks = paths(&v["forks"]);
+        }
         if let Some(e) = v["engine"].as_str() {
             s.engine = e.to_string();
         }
         s.build = v["build"].as_str().filter(|b| *b != "auto").map(PathBuf::from);
-        if let Some(p) = v["port"].as_u64() {
-            s.port = p as u16;
+        if let Some(p) = v["port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+            s.port = p;
         }
         s.sysone_model = v["sysone_model"].as_str().map(PathBuf::from);
         s.sysone_build = v["sysone_build"].as_str().map(PathBuf::from);
-        if let Some(p) = v["sysone_port"].as_u64() {
-            s.sysone_port = p as u16;
+        if let Some(p) = v["sysone_port"].as_u64().and_then(|p| u16::try_from(p).ok()) {
+            s.sysone_port = p;
         }
         if let Some(n) = v["sysone_ngl"].as_i64() {
             s.sysone_ngl = n as i32;

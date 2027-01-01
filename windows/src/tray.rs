@@ -74,15 +74,22 @@ impl Tray {
         ] {
             menu.append(item).ok();
         }
-        let icon = TrayIconBuilder::new()
+        let icon_result = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             // Left is the flyout and right is the menu. Without this the menu opens on
             // both, so a left click flashed it before the sheet appeared.
             .with_menu_on_left_click(false)
             .with_tooltip("Local AI Server")
             .with_icon(mark(Pose::Lying, 1.0, (130, 136, 143)))
-            .build()
-            .ok();
+            .build();
+        let icon = match icon_result {
+            Ok(i) => Some(i),
+            Err(e) => {
+                // Without this the app runs with no icon and no menu, silently.
+                eprintln!("local-ai-server: tray icon could not be created: {e}");
+                None
+            }
+        };
         Tray {
             _icon: icon,
             start,
