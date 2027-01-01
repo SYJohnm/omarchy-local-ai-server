@@ -116,6 +116,9 @@ Panel {
   readonly property string configuredPolyBinary: setting("polyBinary", "")
   // Upstream Strata's CLI (`strata`), installed per user by its own installer.
   readonly property string configuredStrataCliBinary: setting("strataCliBinary", "")
+  // Basalt's ELF front (`~/basalt/bin/basalt`): it serves the API and spawns
+  // the engine from the config it is given, so the front locates the install.
+  readonly property string configuredBasaltBinary: setting("basaltBinary", "")
   // Memory cap, in GB, for every server this widget starts. Blank leaves the
   // unit uncapped. A model larger than the machine's RAM does not fail on its
   // own -- it swaps until the desktop stops answering -- so this is the one
@@ -264,6 +267,7 @@ Panel {
   property string detectedStrataBinary: ""
   property string detectedPolyBinary: ""
   property string detectedStrataCliBinary: ""
+  property string detectedBasaltBinary: ""
   // Model directories found by the capability probe. Read by the Model page
   // and by model discovery; persisted rather than re-derived every load.
   property var detectedModelDirs: []
@@ -278,12 +282,35 @@ Panel {
   readonly property string strataBinary: configuredStrataBinary !== "" ? expandPath(configuredStrataBinary) : detectedStrataBinary
   readonly property string polyBinary: configuredPolyBinary !== "" ? expandPath(configuredPolyBinary) : detectedPolyBinary
   readonly property string strataCliBinary: configuredStrataCliBinary !== "" ? expandPath(configuredStrataCliBinary) : detectedStrataCliBinary
+  readonly property string basaltBinary: configuredBasaltBinary !== "" ? expandPath(configuredBasaltBinary) : detectedBasaltBinary
+  // The user's basalt_config.json, the source of truth for Basalt's run
+  // config. Found by searching known locations; the launch script copies it
+  // to settingsDir so basalt --config has a stable local path.
+  property string basaltSourceConfig: ""
+  Process {
+    id: basaltSourceFindProc
+    command: ["bash", "-c",
+      "for d in \"$HOME/basalt\" \"$HOME\" $(dirname \"" + root.basaltBinary + "\") $(dirname \"" + root.basaltBinary + "\")/..; do " +
+      "f=\"$d/basalt_config.json\"; [ -f \"$f\" ] && echo \"$f\" && exit 0; done; exit 1"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var p = String(text).trim()
+        if (p !== "") root.basaltSourceConfig = p
+      }
+    }
+  }
+
+  // Writes an edited field back to the user's basalt_config.json.
+  Process { id: basaltJsonWriteProc }
+
   readonly property string activeBinary:
     root.backend === "ollama" ? root.ollamaBinary
     : root.backend === "systemone" ? root.activeSystemoneBinary
     : root.backend === "rustingstrata" ? root.strataBinary
     : root.backend === "polystrata" ? root.polyBinary
     : root.backend === "strata" ? root.strataCliBinary
+    : root.backend === "basalt" ? root.basaltBinary
     : root.launchLlamaBinary
   // The model the current backend would launch. System One keeps its own
   // selection because the chat model list can point at a different file.
@@ -354,13 +381,16 @@ Panel {
     var poly = root.polyBinary !== ""
       ? Backends.engineGate(root.strataGates, "PolyStrata", root.polyBinary, [paths.python, paths.engine]) : null
     if (poly) out.push(poly)
+    var basalt = root.basaltBinary !== ""
+      ? Backends.engineGate(root.strataGates, "Basalt", root.basaltBinary, []) : null
+    if (basalt) out.push(basalt)
     return out
   }
   readonly property bool engineGateReady: root.strataGateProbed
-    || (root.backend !== "rustingstrata" && root.backend !== "polystrata")
+    || (root.backend !== "rustingstrata" && root.backend !== "polystrata" && root.backend !== "basalt")
   // Why the selected Strata engine may not be launched; empty when it may.
   function engineHold() {
-    if (root.backend !== "rustingstrata" && root.backend !== "polystrata") return ""
+    if (root.backend !== "rustingstrata" && root.backend !== "polystrata" && root.backend !== "basalt") return ""
     // Closed until the gate has answered: a launch must not slip in before it.
     if (!root.strataGateProbed) return "Still checking " + root.backendSpec.label + " — try again in a moment"
     for (var i = 0; i < root.engineBuilds.length; i++) {
@@ -1707,7 +1737,8 @@ Panel {
     systemone: false,
     rustingstrata: root.strataBinary !== "",
     polystrata: root.polyBinary !== "",
-    strata: root.strataCliBinary !== ""
+    strata: root.strataCliBinary !== "",
+    basalt: root.basaltBinary !== ""
   }, root.capabilitiesProbed)
 
   // A saved backend that is not installed here (settings copied from another
@@ -1924,6 +1955,11 @@ Panel {
       // is the same whatever changed. An adopted server's config is unknown
       // (hash ""), which must not read as changed.
       ? root.runningConfigHash !== "" && root.polyConfigHash() !== root.runningConfigHash
+      : root.backend === "basalt"
+      // Same story as PolyStrata: the tuning lives in the run config the
+      // plugin writes, so the restart check fingerprints it. An adopted
+      // server's config is unknown (hash ""), which must not read as changed.
+      ? root.runningConfigHash !== "" && root.basaltConfigHash() !== root.runningConfigHash
       : root.backend === "strata"
       // Its tuning is the run config on disk, which the plugin does not
       // rewrite. What it can tell is that a different config is selected: the
@@ -2013,6 +2049,83 @@ Panel {
     return Backends.polyStrataRunConfig(cfg)
   }
 
+  // The run config Basalt's front reads: the user's basalt_config.json is the
+  // source of truth, patched with the panel's model/port/alias so the launch
+  // names what the picker selected. The restart check fingerprints it
+  // (basaltConfigHash) instead of comparing the launch line.
+  function basaltConfig(model, port) {
+    var src = root.basaltSourceText
+    if (src === "") return Backends.basaltRunConfig({ model: model, port: port })
+    var cfg
+    try { cfg = JSON.parse(src) } catch (e) { return Backends.basaltRunConfig({ model: model, port: port }) }
+    // Patch the model entry with the panel's selection and port.
+    if (cfg.models && cfg.models.length > 0) {
+      cfg.models[0].model = model
+      if (root.modelAlias.trim() !== "") cfg.models[0].alias = root.modelAlias.trim()
+      // The built-in Context row is the panel's context knob for every
+      // engine; for basalt it lands in the JSON's max-context.
+      var ctx = parseInt(root.contextSize, 10) || 0
+      if (ctx > 0) cfg.models[0]["max-context"] = ctx
+    }
+    if (cfg.server) cfg.server.port = parseInt(port, 10) || 8090
+    return cfg
+  }
+
+  // Editable rows for the Basalt JSON config: keys of the model entry the
+  // panel does not otherwise manage. Values read from basaltSourceText;
+  // committing writes the patch back to the user's file.
+  readonly property var basaltJsonRowDefs: [
+    { key: "kv",          label: "KV quant",     hint: "fp16",   choices: ["fp16", "int8", "nvfp4", "k8v4", "k8v5"] },
+    { key: "drafter",     label: "Drafter",      hint: "none",   choices: ["mtp", "dflash2", "dmtp"] },
+    { key: "ple-io",      label: "PLE IO",       hint: "direct", choices: ["direct", "ram"] },
+    { key: "vision",      label: "Vision",       hint: "off",    choices: ["off", "dynamic", "cpu", "0"] },
+    { key: "gpu",         label: "GPU card",     hint: "0",      isInt: true }
+  ]
+
+  function basaltJsonRows() {
+    if (root.basaltSourceText === "") return []
+    var entry
+    try { entry = JSON.parse(root.basaltSourceText).models[0] } catch (e) { return [] }
+    if (!entry) return []
+    var out = []
+    for (var i = 0; i < root.basaltJsonRowDefs.length; i++) {
+      var def = root.basaltJsonRowDefs[i]
+      if (entry[def.key] === undefined) continue
+      out.push({ key: def.key, label: def.label, value: String(entry[def.key]),
+                 hint: def.hint, choices: def.choices, isInt: def.isInt === true })
+    }
+    return out
+  }
+
+  // Commit one field into the user's basalt_config.json: empty removes the
+  // key (engine default), a number key stays a number, everything else a
+  // string. The file is written atomically and basaltSourceText updated so
+  // the rows show the new value at once.
+  function setBasaltJsonField(key, value) {
+    if (root.basaltSourceConfig === "" || root.basaltSourceText === "") return
+    var cfg
+    try { cfg = JSON.parse(root.basaltSourceText) } catch (e) { return }
+    if (!cfg.models || !cfg.models[0]) return
+    var prev = cfg.models[0][key]
+    var text = String(value).trim()
+    if (text === "") delete cfg.models[0][key]
+    else if (typeof prev === "number") cfg.models[0][key] = parseInt(text, 10) || 0
+    else cfg.models[0][key] = text
+    var out = JSON.stringify(cfg, null, 2) + "\n"
+    root.basaltSourceText = out
+    basaltJsonWriteProc.command = ["bash", "-c",
+      Backends.writeOrStop(root.shellQuote, out, root.basaltSourceConfig)]
+    basaltJsonWriteProc.running = true
+  }
+  function basaltConfigHash() {
+    return JSON.stringify(root.basaltConfig(root.launchModel, root.port))
+  }
+
+  function basaltArgs(model, port) {
+    return Backends.basaltLaunchArgs(root.basaltBinary, root.basaltConfigPath,
+                                     root.host, port, root.extraArgTokens())
+  }
+
   function polyConfigHash() {
     return JSON.stringify(root.polyStrataConfig(root.launchModel, root.port))
   }
@@ -2042,6 +2155,8 @@ Panel {
       return root.rustingStrataArgs(root.launchModel, root.port)
     if (root.backend === "polystrata")
       return Backends.polyStrataLaunchArgs(root.polyBinary, root.host, root.port, root.polyConfigPath)
+    if (root.backend === "basalt")
+      return root.basaltArgs(root.launchModel, root.port)
     if (root.backend === "strata")
       return root.strataCliArgs(root.launchModel, root.port)
     if (root.backend === "llamacpp" && root.routerMode)
@@ -3487,6 +3602,11 @@ Panel {
   // PolyStrata's run config, written at launch for the same reason: it has to
   // match the tuning the page holds now, not what its setup wrote once.
   readonly property string polyConfigPath: settingsDir + "polystrata.json"
+  // Basalt's run config, written at launch: a copy of the source config the
+  // plugin reads, so the launch script has a stable local path to point at.
+  readonly property string basaltConfigPath: settingsDir + "basalt.json"
+  // The source config's content, read once at startup from basaltSourceConfig.
+  property string basaltSourceText: ""
   property bool settingsLoaded: false
 
   readonly property string slotSaveDir: settingsDir + "slots/"
@@ -4158,10 +4278,23 @@ Panel {
     onTriggered: root.flushSettings()
   }
 
+  // The basalt run config the user maintains beside the binary. Read once at
+  // startup; the launch script copies it to the plugin's own settingsDir so
+  // basalt --config has a stable local path.
+  FileView {
+    id: basaltSourceFile
+    path: root.basaltSourceConfig
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.basaltSourceText = text()
+    onLoadFailed: root.basaltSourceText = ""
+  }
+
   Component.onCompleted: {
     ensureSettingsDirProc.running = true
     hwProbe.running = true
     capabilityProbe.running = true
+    basaltSourceFindProc.running = true
   }
 
   // ---- First-run setup actions ----
@@ -4622,7 +4755,13 @@ Panel {
       "for b in " + Backends.strataBinaryCandidates(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
       "  [ -x \"$b\" ] && { echo \"strata=$b\"; break; }; done; " +
       "command -v strata >/dev/null 2>&1 && echo \"stratapath=$(command -v strata)\"; " +
-      "for d in " + Backends.ggufSearchDirs(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
+      // Basalt: one ELF front per checkout. It serves the API and spawns the
+      // engine from the config it is given, so the front's path locates the
+      // whole install.
+      "for b in " + Backends.basaltBinaryCandidates(Quickshell.env("HOME")).map(root.shellQuote).join(" ") + "; do " +
+      "  [ -x \"$b\" ] && { echo \"basalt=$b\"; break; }; done; " +
+      "command -v basalt >/dev/null 2>&1 && echo \"basaltPath=$(command -v basalt)\"; " +
+      "for d in " + Backends.ggufSearchDirs(Quickshell.env("HOME")).concat(Backends.basaltModelDirs(Quickshell.env("HOME"))).map(root.shellQuote).join(" ") + "; do " +
       "  [ -d \"$d\" ] && echo \"dir=$d\"; done"]
     stdout: StdioCollector {
       waitForEnd: true
@@ -4646,6 +4785,8 @@ Panel {
           else if (key === "poly" && root.detectedPolyBinary === "") root.detectedPolyBinary = value
           else if (key === "strata" && root.detectedStrataCliBinary === "") root.detectedStrataCliBinary = value
           else if (key === "stratapath" && root.detectedStrataCliBinary === "") root.detectedStrataCliBinary = value
+          else if (key === "basalt" && root.detectedBasaltBinary === "") root.detectedBasaltBinary = value
+          else if (key === "basaltPath" && root.detectedBasaltBinary === "") root.detectedBasaltBinary = value
           else if (key === "dir") dirs.push(value)
         }
         // No systemd, or a manager too old to report it: fall back to the
@@ -4671,8 +4812,14 @@ Panel {
     if (root.detectedLlamaBinary !== "") extra.push(root.detectedLlamaBinary)
     for (var i = 0; i < root.extraBuildPaths.length; i++) extra.push(expandPath(root.extraBuildPaths[i]))
     var argv = ["python3", root.pluginDir + "/llama_builds.py"].concat(extra)
-    if (root.approvedBuilds.length > 0)
-      argv = argv.concat(["--trust"]).concat(root.approvedBuilds)
+    // Engine paths are not llama-server builds, and the plain probe lists
+    // every trusted path as a build: an engine would show up as an
+    // "unsupported" row beside its own engine row in Settings › Builds.
+    // Engines go to the gate probe only.
+    var enginePaths = [root.strataBinary, root.polyBinary, root.strataCliBinary, root.basaltBinary]
+    var trust = root.approvedBuilds.filter(function(p) { return enginePaths.indexOf(p) === -1 })
+    if (trust.length > 0)
+      argv = argv.concat(["--trust"]).concat(trust)
     buildsProbe.command = argv
     buildsProbe.running = true
     root.probeEngineGate()
@@ -4687,6 +4834,7 @@ Panel {
       var paths = Backends.polyStrataPaths(root.polyBinary)
       files = files.concat([root.polyBinary, paths.python, paths.engine])
     }
+    if (root.basaltBinary !== "") files.push(root.basaltBinary)
     var argv = ["python3", root.pluginDir + "/llama_builds.py", "--gate"].concat(files)
     if (root.approvedBuilds.length > 0)
       argv = argv.concat(["--trust"]).concat(root.approvedBuilds)
@@ -4708,6 +4856,10 @@ Panel {
   }
   onStrataBinaryChanged: if (root.capabilitiesProbed) root.probeEngineGate()
   onPolyBinaryChanged: if (root.capabilitiesProbed) root.probeEngineGate()
+  onBasaltBinaryChanged: {
+    if (root.capabilitiesProbed) root.probeEngineGate()
+    basaltSourceFindProc.running = true
+  }
   onStrataCliBinaryChanged: {
     if (!root.capabilitiesProbed) return
     if (root.backend === "strata") root.refreshModels()
@@ -4787,9 +4939,10 @@ Panel {
       var node = nodes[i]
       if (node.type === "file") {
         var opt = byPath[node.path]
-        node.label = opt ? opt.label : node.name.replace(/\.gguf$/i, "")
+        node.label = opt ? opt.label : node.name.replace(/\.(gguf|basalt)$/i, "")
         node.description = opt ? opt.description : ""
         node.mtp = opt ? opt.mtp : false
+        node.unsupported = opt ? !!opt.unsupported : false
         used[node.path] = true
         n++
       } else {
@@ -4850,6 +5003,7 @@ Panel {
           label: opt.label,
           description: opt.description,
           mtp: opt.mtp,
+          unsupported: !!opt.unsupported,
           children: []
         })
       }
@@ -4989,10 +5143,15 @@ Panel {
     root.scanning = true
     // -L so symlinked model collections are followed; findings are de-duped
     // by path in buildModelOptions. The depth cap matches the Settings count.
+    // Basalt packs are not GGUF: with Basalt as the backend the scan looks
+    // for both, so .basalt files are listed. The .gguf companions beside
+    // them stay listed too, greyed as unsupported by buildModelOptions.
     var cmd = ["find", "-L"].concat(root.searchDirs).concat([
       "-maxdepth", String(root.modelScanDepth),
       "(", "-type", "f", "-iname", "*.gguf", "-printf", "F\t%p\n", ")"
     ])
+    if (root.backend === "basalt")
+      cmd = cmd.concat(["-o", "(", "-type", "f", "-iname", "*.basalt", "-printf", "F\t%p\n", ")"])
     treeScan.command = cmd
     treeScan.gen = root.scanGen
     treeScan.running = false
@@ -5033,9 +5192,14 @@ Panel {
         if (systemoneScan.gen !== root.systemoneScanGen) return
         var parsed = Model.parseFindOutput(text)
         var split = Model.classifyModelFiles(parsed.files)
+        // System One serves GGUFs like llama.cpp does: Basalt packs are not
+        // models here, so they stay out of its picker.
+        var ggufs = []
+        for (var i = 0; i < split.models.length; i++)
+          if (/\.gguf$/i.test(split.models[i])) ggufs.push(split.models[i])
         var opts = []
-        for (var i = 0; i < split.models.length; i++) {
-          var p = split.models[i]
+        for (var i = 0; i < ggufs.length; i++) {
+          var p = ggufs[i]
           opts.push({ value: p,
                       label: Model.plainText(Model.baseName(p).replace(/\.gguf$/i, ""), 160),
                       description: Model.plainText(Model.dirName(p), 200) })
@@ -5106,7 +5270,18 @@ Panel {
           return
         }
         root.pendingModelFiles = all
-        probeScan.command = ["python3", root.probeScript].concat(all)
+        // Only the GGUFs are probed: the probe reads GGUF headers, and a
+        // Basalt pack would make it fail or guess. Packs get no badges.
+        var ggufs = all.filter(function(p) { return /\.gguf$/i.test(p) })
+        if (ggufs.length === 0) {
+          root.modelCaps = {}
+          root.modelGeometry = {}
+          root.modelOptions = root.buildModelOptions(root.pendingModelFiles, {})
+          root.scanning = false
+          root.validateSelection()
+          return
+        }
+        probeScan.command = ["python3", root.probeScript].concat(ggufs)
         probeScan.gen = root.scanGen
         probeScan.running = false
         probeScan.running = true
@@ -5174,15 +5349,24 @@ Panel {
       var sharedName = blobNames[path]
       if (sharedName) badges.unshift("shared with ollama")
 
+      // What the active engine cannot serve is shown, not hidden: a Basalt
+      // pack greys out on the GGUF engines and a GGUF on Basalt, with the
+      // reason in the description. The value stays the real path either way.
+      var unsupported = root.backend === "basalt" ? /\.gguf$/i.test(path)
+        : /\.basalt$/i.test(path)
+
       out.push({
         value: path,
         // The label and description are a file name and a directory, and the
         // picker renders them through a shared component whose Text format
         // the plugin cannot set -- so markup is neutralised here. The value
         // stays the real path: it is a launch argument, not display text.
-        label: Model.plainText(sharedName ? sharedName : name.replace(/\.gguf$/i, ""), 160),
-        description: Model.plainText(badges.join(" · ") || Model.dirName(path), 200),
-        mtp: hasMtp
+        label: Model.plainText(sharedName ? sharedName : name.replace(/\.(gguf|basalt)$/i, ""), 160),
+        description: Model.plainText(unsupported
+          ? root.backendSpec.label + " cannot serve this file"
+          : (badges.join(" · ") || Model.dirName(path)), 200),
+        mtp: hasMtp,
+        unsupported: unsupported
       })
     }
     return out
@@ -5288,7 +5472,12 @@ Panel {
     var opts = root.modelOptions
     for (var i = 0; i < opts.length; i++)
       if (opts[i].value === root.selectedModel) return
-    root.selectedModel = opts.length > 0 ? opts[0].value : ""
+    // Fall to the first file the active engine can serve, so switching to an
+    // engine that cannot serve the current pick does not leave it selected.
+    var fallback = ""
+    for (var j = 0; j < opts.length; j++)
+      if (!opts[j].unsupported) { fallback = opts[j].value; break }
+    root.selectedModel = fallback !== "" ? fallback : (opts.length > 0 ? opts[0].value : "")
   }
 
   function selectModel(value) {
@@ -5801,6 +5990,21 @@ Panel {
       var upEnv = root.envScriptPrefix()
       script = (upEnv !== "" ? upEnv + " " : "") +
         "exec " + upArgs.map(root.shellQuote).join(" ")
+    } else if (root.backend === "basalt") {
+      // Basalt's front is spawned from the run config: the config names the
+      // pack, the engine flags (kv, drafter, vision) and the port, and the
+      // front spawns the engine and its Python server from it. Plain exec,
+      // like PolyStrata: the front locates its install from where it is run.
+      // shortcut: no process marker, so the no-systemd fallback (pgrep/pkill
+      // by marker) cannot see this server; with systemd-run, which is the
+      // normal case, every path goes through the unit instead.
+      var basaltArgs = root.basaltArgs(root.launchModel, root.port)
+      var basaltEnv = root.envScriptPrefix()
+      script =
+        "mkdir -p -m 700 " + root.shellQuote(root.settingsDir) + "; " +
+        Backends.writeOrStop(root.shellQuote, JSON.stringify(root.basaltConfig(root.launchModel, root.port), null, 1), root.basaltConfigPath) +
+        (basaltEnv !== "" ? basaltEnv + " " : "") +
+        "exec " + basaltArgs.map(root.shellQuote).join(" ")
     } else if (root.backend === "polystrata") {
       // Three steps, because this engine needs more than a command line: the
       // run config naming the engine and its flags, a tokenizer pack beside
@@ -5912,7 +6116,8 @@ Panel {
       : root.launchModel
     root.routerLoadedSeen = ""
     root.runningConfigHash = root.backend === "ollama" ? root.ollamaConfigHash()
-      : root.backend === "polystrata" ? root.polyConfigHash() : ""
+      : root.backend === "polystrata" ? root.polyConfigHash()
+      : root.backend === "basalt" ? root.basaltConfigHash() : ""
     root.adopted = false
     root.starting = true
     root.expectedStop = false
@@ -8406,19 +8611,30 @@ Panel {
 
         // ---- Settings / first-run ----
         //
-        // shortcut: sections are not scrollable; about six rows per section
-        // fit the fixed 460px card. Wrap this in a Flickable if a collection
-        // ever grows past that.
-        //
         // One page of dotted rows and collapsible sections, not a wizard:
         // after first run the same screen is the settings panel, so a folder
         // or a fork can be added without hand-editing shell.json. The first
         // run simply opens it with setupDone still false.
-        ColumnLayout {
+        //
+        // Scrollable: the sections grow past the fixed card (engine rows,
+        // build trust rows), so the page flicks like the Model tab instead
+        // of painting past the card's bottom edge.
+        Flickable {
+          id: settingsFlick
           Layout.fillWidth: true
           Layout.fillHeight: true
           visible: (root.showingSetup || root.showingSettings) && !root.showingLogs
-          spacing: Style.space(6)
+          clip: true
+          contentWidth: width
+          contentHeight: settingsColumn.implicitHeight
+          boundsBehavior: Flickable.StopAtBounds
+          ScrollBar.vertical: PaperScroll {}
+
+          ColumnLayout {
+            id: settingsColumn
+            // Clear of the scroll bar, as the Model tab's column is.
+            width: settingsFlick.width - Style.space(10)
+            spacing: Style.space(6)
 
           RowLayout {
             Layout.fillWidth: true
@@ -9441,6 +9657,7 @@ Panel {
               }
             }
           }
+          }
         }
 
         // ---- Pages ----
@@ -9987,6 +10204,10 @@ Panel {
                         readonly property bool isDir: node.type === "dir"
                         readonly property bool current: !isDir && node.path === root.launchModel
                         readonly property bool open: isDir && root.expandedModelDirs[node.path] === true
+                        // Shown, not hidden: what the active engine cannot
+                        // serve stays in the list, greyed, with the reason
+                        // in the tooltip.
+                        readonly property bool unsupported: !isDir && node.unsupported === true
                         readonly property bool routerLoaded: !isDir && root.routerLoadedPaths.indexOf(node.path) !== -1
                         readonly property bool routerLoading: !isDir && root.routerLoadingPaths.indexOf(node.path) !== -1
 
@@ -10008,14 +10229,14 @@ Panel {
                           PanelText {
                             text: isDir ? (open ? "-" : "+") : "·"
                             color: current ? Commons.Color.accent : root.bar.foreground
-                            opacity: current ? 1.0 : 0.45
+                            opacity: current ? 1.0 : (unsupported ? 0.25 : 0.45)
                           }
 
                           WordText {
                             Layout.fillWidth: true
                             full: isDir ? node.name : Model.leafLabel(node.label, node.path)
                             color: current ? Commons.Color.accent : root.bar.foreground
-                            opacity: isDir ? 0.9 : (current ? 1.0 : 0.85)
+                            opacity: unsupported ? 0.4 : (isDir ? 0.9 : (current ? 1.0 : 0.85))
                           }
 
                           RowLayout {
@@ -10066,13 +10287,13 @@ Panel {
                           }
                         }
 
-                        HoverHandler { id: rowHover; cursorShape: Qt.PointingHandCursor }
+                        HoverHandler { id: rowHover; cursorShape: (isDir || !unsupported) ? Qt.PointingHandCursor : Qt.ArrowCursor }
                         MouseArea {
                           anchors.fill: parent
-                          cursorShape: Qt.PointingHandCursor
+                          cursorShape: (isDir || !unsupported) ? Qt.PointingHandCursor : Qt.ArrowCursor
                           onClicked: {
                             if (isDir) root.toggleModelDir(node)
-                            else root.selectActiveModel(node.path)
+                            else if (!unsupported) root.selectActiveModel(node.path)
                           }
                         }
                         PanelToolTip {
@@ -10093,6 +10314,8 @@ Panel {
                             ? "No matching model"
                             : (root.backend === "ollama"
                                 ? "No models pulled. Run: ollama pull <model>"
+                                : root.backend === "basalt"
+                                ? "No .basalt packs found. Set a models directory in plugin settings."
                                 : "No .gguf files found. Set a models directory in plugin settings."))
                   opacity: 0.5
                   width: parent.width - Style.space(24)
@@ -10198,6 +10421,29 @@ Panel {
                 wrapMode: Text.WordWrap
                 font.pixelSize: root.fontSizeSmall
               }
+
+              // Basalt: a shortcut to the user's basalt_config.json, the file
+              // the launch script copies into the plugin's settingsDir. The
+              // panel reads it at startup; editing it in the user's editor and
+              // restarting the instance picks up the change.
+              PanelText {
+                Layout.fillWidth: true
+                visible: root.tuneBackend === "basalt" && root.basaltSourceConfig !== ""
+                text: "Config: " + root.basaltSourceConfig + "  (edit, then restart)"
+                opacity: 0.5
+                wrapMode: Text.WordWrap
+                font.pixelSize: root.fontSizeSmall
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: editBasaltConfigProc.command = ["xdg-open", root.basaltSourceConfig]
+                }
+              }
+
+              Process {
+                id: editBasaltConfigProc
+              }
+
               Item { Layout.fillHeight: true }
             }
             }
@@ -11914,6 +12160,38 @@ Panel {
                   text: root.backend === "polystrata"
                     ? "RAM held for the experts outside VRAM (--ram-experts-mib), in MB. Blank: the engine decides."
                     : "Host RAM cap for the engine (--max-ram), in MB. It then places fewer experts in RAM instead of being killed. Blank: the engine decides."
+                }
+              }
+
+              // ---- Basalt config (basalt_config.json) ----
+              // Rows for the JSON keys the panel does not otherwise manage:
+              // the file is the source of truth, a commit writes it back.
+              ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(2)
+                visible: root.tuneBackend === "basalt" && root.basaltJsonRows().length > 0
+
+                PanelText {
+                  Layout.fillWidth: true
+                  text: "basalt_config.json — committed edits are written back to " + root.basaltSourceConfig
+                  opacity: 0.5
+                  wrapMode: Text.WordWrap
+                  font.pixelSize: root.fontSizeSmall
+                }
+
+                Repeater {
+                  model: root.basaltJsonRows()
+                  delegate: ValueRow {
+                    required property var modelData
+                    label: modelData.label
+                    value: modelData.value
+                    hint: modelData.hint
+                    tooltip: "\"" + modelData.key + "\" in " + root.basaltSourceConfig
+                    choices: modelData.choices
+                    inputValidator: modelData.isInt ? basaltJsonRowInt : null
+                    IntValidator { id: basaltJsonRowInt; bottom: 0; top: 16 }
+                    onCommitted: function(t) { root.setBasaltJsonField(modelData.key, t) }
+                  }
                 }
               }
             }

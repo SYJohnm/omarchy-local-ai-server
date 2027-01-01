@@ -286,6 +286,27 @@ test("Strata: /metrics says what it is doing and how fast", () => {
   assert.equal(generating.tok_s, 12.5)
   assert.equal(generating.queued, 2)
 
+  // Basalt serves the same document, but spells the prefill progress as a
+  // `load` block and names the context under max_context.
+  const basaltReading = Backends.strataMetrics(JSON.stringify({
+    engine: { model: "qwen4-stq-8gb", max_context: 131072 },
+    live: { state: "reading", load: { total: 48405, cache: 48206, processed: 48405 },
+            prefill_tok_s_mean: 61.2, queued: 0 }
+  }))
+  assert.equal(basaltReading.state, "reading")
+  assert.equal(basaltReading.prompt_total, 48405)
+  assert.equal(basaltReading.prompt_read, 48405)
+  assert.equal(basaltReading.prefill_tok_s, 61.2)
+  assert.equal(basaltReading.context, 131072)
+
+  // Strata's own spelling still wins when both are present.
+  const both = Backends.strataMetrics(JSON.stringify({
+    live: { state: "reading", prompt_read: 10, prompt_total: 20,
+            load: { total: 999, processed: 999 } }
+  }))
+  assert.equal(both.prompt_read, 10)
+  assert.equal(both.prompt_total, 20)
+
   assert.equal(Backends.strataMetrics('{"engine":{}}'), null)
   assert.equal(Backends.strataMetrics("not json"), null)
 })

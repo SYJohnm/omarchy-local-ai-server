@@ -38,6 +38,32 @@ la fois. Backend `strata` :
 - [ ] **Non testé de bout en bout dans le panneau** : le stop d'un serveur
       adopté et le redémarrage (le serveur de la machine a seulement été arrêté
       et relancé à la main via `strata launch`). À vérifier au premier usage.
+
+## Basalt (jesdga95) — ajouté (2026-12-30)
+
+Quatrième moteur, dérivé de PolyStrata : un pack `.basalt` (denses + experts +
+vision tower dans un seul fichier), servi par `basalt serve --config`. Backend
+`basalt` :
+
+- [x] **Modèles = packs `.basalt`** scannés dans `~/models-local/basalt` (et
+      `~/models/basalt`), avec le `.gguf` compagnon pour la tokenisation.
+      Les `.gguf` seuls sont grisés dans le sélecteur : `basalt serve` ne les
+      lance pas.
+- [x] **Lancement** : le plugin écrit un run config `basalt.json` dans le state
+      directory (pack, alias, `kv int8`, `drafter mtp`, `ple-io direct`,
+      `vision dynamic`, `max-context`, `gpu 0`, port) puis
+      `bin/basalt serve --config <fichier>`. Pas de `--threads` : le moteur
+      n'a pas ce flag, une clé inconnue arrête le start.
+- [x] **Débit en direct** depuis le JSON `GET /metrics` : même forme que
+      Strata (`live.state`, `tok_s`, `prefill_tok_s_mean`, `prompt_read`).
+- [x] **Adoption** du serveur déjà lancé, reconnu par `service: "basalt"`
+      dans `/health`.
+- [x] **Images** : `vision dynamic` est écrit dans le run config (la vision
+      tower du pack lit les images en empruntant des slots de l'expert cache) ;
+      le contrôle mmproj GGUF est masqué pour ce backend.
+- [ ] **Non testé de bout en bout dans le panneau** : le serveur de la machine
+      tourne lancé à la main (script + config écrits à la main) ; le lancement
+      via le plugin, le stop et l'adoption restent à vérifier au premier usage.
 - [x] **Instances supplémentaires sur Strata** : `supportsMultiple` et
       `EXTRA_ENGINES` incluent désormais `strata`. Une instance sur ce moteur
       est lancée par `strata serve --profile <son run config>` (exec nu, sans

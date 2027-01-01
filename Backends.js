@@ -54,13 +54,14 @@ function ollamaBinaryCandidates(home) {
   ]
 }
 
-// RustingStrata ships as one Rust binary, built from source: there is no
-// package for it, so the checkout's own target/release comes first.
+// RustingStrata ships as one Rust binary. The system-installed binary in
+// ~/.local/bin (updated via `rustingstrata update`) comes first, so the plugin
+// uses the same version the user manages from the terminal.
 function rustingStrataBinaryCandidates(home) {
   var h = String(home || "")
   return [
-    h + "/Assistant/engines/RustingStrata/target/release/rustingstrata",
     h + "/.local/bin/rustingstrata",
+    h + "/Assistant/engines/RustingStrata/target/release/rustingstrata",
     "/usr/bin/rustingstrata",
     "/usr/local/bin/rustingstrata"
   ]
@@ -89,6 +90,30 @@ function strataBinaryCandidates(home) {
     h + "/.local/bin/strata",
     "/usr/local/bin/strata",
     "/usr/bin/strata"
+  ]
+}
+
+// Basalt (github.com/jesdga95/basalt) ships one ELF front per checkout: it
+// serves the OpenAI API and spawns the engine (and its Python server) from
+// the config file it is given, so the front's path locates the whole install.
+function basaltBinaryCandidates(home) {
+  var h = String(home || "")
+  return [
+    h + "/basalt/bin/basalt",
+    h + "/.local/bin/basalt",
+    "/usr/local/bin/basalt",
+    "/usr/bin/basalt"
+  ]
+}
+
+// Directories worth scanning for .basalt packs, in priority order. The same
+// scan that finds GGUFs picks these up, so a pack folder is detected without
+// configuration; the picker greys out what the active backend cannot serve.
+function basaltModelDirs(home) {
+  var h = String(home || "")
+  return [
+    h + "/models-local/basalt",
+    h + "/models/basalt"
   ]
 }
 
@@ -302,7 +327,34 @@ var STRATA = {
   binaryCandidates: strataBinaryCandidates
 }
 
-var BACKENDS = [LLAMA_CPP, OLLAMA, SYSTEMONE, RUSTINGSTRATA, POLYSTRATA, STRATA]
+// Basalt (jesdga95). One `basalt serve --config <run config>` per model set:
+// the config names the .basalt pack, the engine flags (kv, drafter, vision)
+// and the port, and the front spawns the engine from it. Its models are pack
+// files on disk, not GGUFs -- the picker greys out what it cannot serve.
+var BASALT = {
+  id: "basalt",
+  label: "Basalt",
+  // The port its run configs use.
+  defaultPort: 8090,
+  healthPath: "/health",
+  // {"status":"ok",...,"service":"basalt"}: `service` tells it from a
+  // llama.cpp server, whose health has the same "status":"ok".
+  healthKey: "service",
+  // Its /metrics is the same JSON document shape Strata serves (an `engine`
+  // block and a `live` one), so the same reader covers both.
+  metricsMode: "strata",
+  // A model is a .basalt pack file on disk.
+  modelKind: "file",
+  // Tuning lives in the run config the plugin writes at launch; the extra
+  // args go to the serve command line, which accepts the engine's flags.
+  // No "threads" row: the engine has no --threads flag, so a config key for
+  // it would stop the start. No "vision" row either: the config carries
+  // "dynamic" outright, and the GGUF mmproj control has no meaning for a pack.
+  features: ["ctxSize", "extraArgs", "envVars"],
+  binaryCandidates: basaltBinaryCandidates
+}
+
+var BACKENDS = [LLAMA_CPP, OLLAMA, SYSTEMONE, RUSTINGSTRATA, POLYSTRATA, STRATA, BASALT]
 
 // The KV cache types a backend accepts, or null when the shared list (which
 // comes from the chosen llama.cpp build) applies.
@@ -368,8 +420,9 @@ function isOwnServerReply(backendId, text) {
   // Upstream Strata answers llama.cpp's `{"status":"ok"}` as well. Its
   // `service` field names it, so no other backend may claim it: adopted as
   // RustingStrata it would be watched with the wrong metrics and, worse, be
-  // impossible to stop from the panel.
+  // impossible to stop from the panel. Basalt names itself the same way.
   if (String(body.service || "") === "strata" && String(backendId) !== "strata") return false
+  if (String(body.service || "") === "basalt" && String(backendId) !== "basalt") return false
   return key ? body[key] !== undefined : true
 }
 
@@ -816,6 +869,57 @@ function strataLaunchArgs(binary, configPath, host, port) {
           "--port", String(port || STRATA.defaultPort)]
 }
 
+// ---- Basalt launch ----
+
+// Basalt's run config: the JSON `basalt serve --config` reads, naming the
+// pack, the engine flags and the port. The plugin writes it at launch, the
+// way PolyStrata writes its run config, so it matches the tuning the page
+// holds right now rather than whatever setup wrote once.
+//
+// shortcut: kv "int8", drafter "mtp" and ple-io "direct" are the values the
+// 8 GB STQ pack runs with; upgrade when the tuning page grows controls for
+// them (a pack without the named component is refused at start, with a clear
+// error).
+//
+// No threads key: the engine has no --threads flag (data/flags.toml), and a
+// key the engine does not know stops the start.
+function basaltRunConfig(cfg) {
+  cfg = cfg || {}
+  var entry = {
+    model: String(cfg.model || ""),
+    alias: String(cfg.alias || "model"),
+    kv: "int8",
+    drafter: "mtp",
+    "ple-io": "direct",
+    // The pack keeps the vision tower; dynamic borrows expert-cache slots
+    // only while an image is read, which is what an 8 GB card can afford.
+    vision: "dynamic"
+  }
+  var ctx = parseInt(cfg.contextSize, 10)
+  if (isFinite(ctx) && ctx > 0) entry["max-context"] = ctx
+  // shortcut: device 0 is the only GPU index this panel knows how to pick.
+  if (cfg.gpu) entry.gpu = 0
+
+  return {
+    version: 2,
+    models: [entry],
+    server: { port: parseInt(cfg.port, 10) || BASALT.defaultPort }
+  }
+}
+
+// argv for the Basalt front. The run config carries the engine flags, so
+// nothing here derives tuning; --host and --port keep the panel's endpoint
+// authoritative. extraPieces are the page's pasted arguments, which the serve
+// command line accepts as engine flags.
+function basaltLaunchArgs(binary, configPath, host, port, extraPieces) {
+  var args = [String(binary || "basalt"), "serve",
+              "--config", String(configPath || ""),
+              "--host", String(host || "127.0.0.1"),
+              "--port", String(port || BASALT.defaultPort)]
+  if (extraPieces) args = args.concat(extraPieces)
+  return args
+}
+
 // `strata models list --installed --json` as picker options. A config that is
 // listed but missing its files still appears: launching it is the CLI's call,
 // and hiding it would make an installed model silently vanish.
@@ -844,22 +948,28 @@ function strataModelOptions(json) {
 
 // The live block of GET /metrics. One reader for the poll and for the tests:
 // state is "reading" (prefill), "generating", "idle" or "unloaded".
+//
+// Basalt serves the same document shape but names the prefill progress
+// differently: Strata carries prompt_read/prompt_total at the top of `live`,
+// Basalt carries a `load` block {total, cache, processed}. Both spellings are
+// read, the server's own first.
 function strataMetrics(text) {
   var data
   try { data = typeof text === "string" ? JSON.parse(String(text).trim()) : text } catch (e) { return null }
   var live = data && data.live
   if (!live || typeof live !== "object") return null
   var engine = (data && data.engine) || {}
+  var load = live.load && typeof live.load === "object" ? live.load : null
   return {
     state: String(live.state || ""),
     queued: Number(live.queued) || 0,
     tok_s: Number(live.tok_s) || 0,
     prefill_tok_s: Number(live.prefill_tok_s_mean) || 0,
-    prompt_total: Number(live.prompt_total) || 0,
-    prompt_read: Number(live.prompt_read) || 0,
+    prompt_total: Number(live.prompt_total) || (load ? Number(load.total) || 0 : 0),
+    prompt_read: Number(live.prompt_read) || (load ? Number(load.processed) || 0 : 0),
     generated: Number(live.generated) || 0,
     model: String(engine.model || ""),
-    context: Number(engine.context) || 0
+    context: Number(engine.context) || Number(engine.max_context) || 0
   }
 }
 
@@ -1145,6 +1255,10 @@ if (typeof module !== "undefined") {
     rustingStrataBinaryCandidates: rustingStrataBinaryCandidates,
     polyStrataBinaryCandidates: polyStrataBinaryCandidates,
     strataBinaryCandidates: strataBinaryCandidates,
+    basaltBinaryCandidates: basaltBinaryCandidates,
+    basaltModelDirs: basaltModelDirs,
+    basaltRunConfig: basaltRunConfig,
+    basaltLaunchArgs: basaltLaunchArgs,
     rustingStrataLaunchArgs: rustingStrataLaunchArgs,
     polyStrataPaths: polyStrataPaths,
     engineGate: engineGate,

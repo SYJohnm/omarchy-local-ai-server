@@ -1,8 +1,8 @@
 # Local AI Server
 
 An Omarchy bar widget that starts, stops and monitors a local inference server —
-**llama.cpp** (`llama-server`), **ollama**, **RustingStrata**, **PolyStrata**
-or upstream **Strata** —
+**llama.cpp** (`llama-server`), **ollama**, **RustingStrata**, **PolyStrata**,
+**Basalt** or upstream **Strata** —
 with live prompt and generation throughput in the bar. One chat backend runs at a time; picking another one
 while a server is running stops it first, then starts the new one as soon as it
 has a model to launch. A **System One** decision model runs *alongside* it, on
@@ -105,6 +105,7 @@ Everything auto-detects; the settings exist to override.
 | `strataBinary` | auto | RustingStrata's binary. Probes the checkout's `target/release`, `~/.local/bin` and `PATH`. |
 | `polyBinary` | auto | PolyStrata's `terminal/strata.py`. Its venv, engine, tokenizer tool and packs are found beside it. |
 | `strataCliBinary` | auto | Upstream Strata's `strata` launcher (`~/.local/bin`, `/usr/local/bin`, PATH). |
+| `basaltBinary` | auto | Basalt's `bin/basalt` (`~/basalt`); its packs are scanned from `~/models-local/basalt`. |
 | `memoryLimitGb` | — | Caps the memory of every server this widget starts. See *Memory cap*. |
 
 Selected model, tuning values, host and port are runtime state in
