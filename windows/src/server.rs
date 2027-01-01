@@ -46,7 +46,12 @@ fn put_in_job(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
     if let Some(job) = kill_on_close_job() {
-        unsafe { AssignProcessToJobObject(job as *mut _, child.as_raw_handle() as *mut _) };
+        let ok = unsafe { AssignProcessToJobObject(job as *mut _, child.as_raw_handle() as *mut _) };
+        // shortcut: an unassigned child outlives the panel; upgrade to
+        // CREATE_SUSPENDED + assign + ResumeThread if this ever fires in the field
+        if ok == 0 {
+            eprintln!("local-ai-server: could not assign child to job object; it may outlive this panel");
+        }
     }
 }
 const LOG_LINES: usize = 400;
@@ -207,6 +212,9 @@ impl Server {
     }
 
     fn start(&mut self, build: &Build, args: Vec<String>, env: Vec<(String, String)>, state: State) {
+        // The killed server's reader threads may still deliver for a moment; anything
+        // they queued must not mark the new one Ready or Failed.
+        while self.rx.try_recv().is_ok() {}
         self.log.clear();
         self.history.clear();
         self.experts = None;
@@ -275,10 +283,18 @@ impl Server {
 
     pub fn stop(&mut self) {
         // Write the prompt out before the process goes, which is the whole difference
-        // between stopping a server and killing it.
-        if let Some((port, file)) = self.cache.clone() {
-            if self.state == State::Ready {
-                save_prompt(port, &file);
+        // between stopping a server and killing it. The save runs on its own thread:
+        // a server that does not answer must not freeze the panel for the POST's
+        // whole timeout (stop is called from the UI, restarts, quit and Drop).
+        if self.state == State::Ready {
+            if let Some((port, file)) = self.cache.clone() {
+                if let Some(c) = self.child.take() {
+                    thread::spawn(move || {
+                        save_prompt(port, &file);
+                        c.kill().ok();
+                        c.wait().ok();
+                    });
+                }
             }
         }
         if let Some(c) = self.child.as_mut() {
@@ -690,11 +706,13 @@ fn post(port: u16, path: &str, body: &str, wait: Duration) -> Option<String> {
 /// Ask the server to write slot 0's prompt out. Done before stopping it, and waited
 /// for: the file is the point of stopping gently rather than killing outright.
 pub fn save_prompt(port: u16, file: &str) -> bool {
+    // 2 s, not 20: this runs while the panel is being stopped; a slow save is worth
+    // losing rather than holding the port (and the UI) for the full timeout.
     post(
         port,
         "/slots/0?action=save",
         &format!("{{\"filename\":\"{file}\"}}"),
-        Duration::from_secs(20),
+        Duration::from_secs(2),
     )
     .is_some_and(|r| r.contains("n_saved") || r.contains("n_written"))
 }
