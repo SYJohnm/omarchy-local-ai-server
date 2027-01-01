@@ -375,6 +375,8 @@ pub struct Sheet {
     /// Which folders of found models are unfolded.
     open_groups: std::collections::HashSet<String>,
     editing: Option<Editing>,
+    /// Row ids for edit rows, leaked once per key instead of once per render.
+    row_ids: RefCell<std::collections::HashMap<String, &'static str>>,
     /// Whose output the Log page is showing.
     log_decision: bool,
     log_scroll: gpui::ScrollHandle,
@@ -394,6 +396,7 @@ impl Sheet {
             tab: Tab::Server,
             open_groups: std::collections::HashSet::new(),
             editing: None,
+            row_ids: RefCell::new(std::collections::HashMap::new()),
             log_decision: false,
             log_scroll: gpui::ScrollHandle::new(),
             log_seen: 0,
@@ -586,6 +589,18 @@ impl Sheet {
 
     /// A row that can be typed into: the value until it is clicked, then a box with the
     /// text and a caret. Enter writes it, Escape leaves it alone.
+    /// The same id for the same key across renders, leaked once per key instead of
+    /// once per render: tuning_page runs on every repaint while the panel is open.
+    fn row_id(&self, key: &str) -> &'static str {
+        let mut ids = self.row_ids.borrow_mut();
+        if let Some(id) = ids.get(key) {
+            return id;
+        }
+        let id: &'static str = Box::leak(key.to_string().into_boxed_str());
+        ids.insert(key.to_string(), id);
+        id
+    }
+
     fn edit_row(
         &self,
         id: &'static str,
@@ -1516,9 +1531,7 @@ impl Sheet {
                     if matches!(k.as_str(), "ctx" | "kv" | "model") {
                         continue;
                     }
-                    // leaked so the row can carry a 'static id; a preset has a handful
-                    // of keys and they are the same ones for the life of the panel
-                    let id: &'static str = Box::leak(k.clone().into_boxed_str());
+                    let id = self.row_id(&k);
                     col = col.child(self.edit_row(id, k.clone(), v, Field::Preset(k), cx));
                 }
                 col.into_any_element()
@@ -1532,7 +1545,7 @@ impl Sheet {
                         col = col.child(self.fact(k, v));
                         continue;
                     }
-                    let id: &'static str = Box::leak(format!("ini-{k}").into_boxed_str());
+                    let id = self.row_id(&format!("ini-{k}"));
                     col = col.child(self.edit_row(id, k.clone(), v, Field::Ini(k), cx));
                 }
                 // An adapter is a row even when the key is not in the file yet: one that
